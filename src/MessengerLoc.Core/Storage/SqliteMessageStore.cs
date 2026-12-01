@@ -348,6 +348,213 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
         }
     }
 
+    public async Task UpsertGroupAsync(GroupConversation group, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var gid = group.GroupId.ToString("D");
+            var updatedMs = (group.LastMessageAtUtc ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
+
+            await using (var convCmd = conn.CreateCommand())
+            {
+                convCmd.Transaction = tx;
+                convCmd.CommandText = """
+                    INSERT INTO Conversations (ConversationId, Kind, Title, UpdatedAtUtcMs, GroupKind, Version, AvatarColorHex, IsJoined)
+                    VALUES ($gid, $kind, $title, $ts, $gkind, $ver, $color, $joined)
+                    ON CONFLICT(ConversationId) DO UPDATE SET
+                        Kind = excluded.Kind,
+                        Title = excluded.Title,
+                        GroupKind = excluded.GroupKind,
+                        Version = CASE
+                            WHEN excluded.Version > Conversations.Version THEN excluded.Version
+                            ELSE Conversations.Version
+                        END,
+                        AvatarColorHex = excluded.AvatarColorHex,
+                        IsJoined = excluded.IsJoined,
+                        UpdatedAtUtcMs = CASE
+                            WHEN excluded.UpdatedAtUtcMs > Conversations.UpdatedAtUtcMs THEN excluded.UpdatedAtUtcMs
+                            ELSE Conversations.UpdatedAtUtcMs
+                        END;
+                    """;
+                convCmd.Parameters.AddWithValue("$gid", gid);
+                convCmd.Parameters.AddWithValue("$kind", (int)ConversationKind.Group);
+                convCmd.Parameters.AddWithValue("$title", group.Title);
+                convCmd.Parameters.AddWithValue("$ts", updatedMs);
+                convCmd.Parameters.AddWithValue("$gkind", (int)group.Kind);
+                convCmd.Parameters.AddWithValue("$ver", group.Version);
+                convCmd.Parameters.AddWithValue("$color", group.AvatarColorHex);
+                convCmd.Parameters.AddWithValue("$joined", group.IsJoined ? 1 : 0);
+                await convCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using (var delMembers = conn.CreateCommand())
+            {
+                delMembers.Transaction = tx;
+                delMembers.CommandText = "DELETE FROM GroupMembers WHERE GroupId = $gid;";
+                delMembers.Parameters.AddWithValue("$gid", gid);
+                await delMembers.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (var memberId in group.MemberIds.Distinct())
+            {
+                await using var insMember = conn.CreateCommand();
+                insMember.Transaction = tx;
+                insMember.CommandText = """
+                    INSERT INTO GroupMembers (GroupId, PeerId, DisplayName)
+                    VALUES ($gid, $pid, $name);
+                    """;
+                insMember.Parameters.AddWithValue("$gid", gid);
+                insMember.Parameters.AddWithValue("$pid", memberId.ToString("D"));
+                insMember.Parameters.AddWithValue(
+                    "$name",
+                    group.MemberNames.TryGetValue(memberId, out var mName) ? mName : string.Empty);
+                await insMember.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task DeleteGroupAsync(Guid groupId, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var gid = groupId.ToString("D");
+
+            await using (var cmd1 = conn.CreateCommand())
+            {
+                cmd1.Transaction = tx;
+                cmd1.CommandText = "DELETE FROM GroupMembers WHERE GroupId = $gid;";
+                cmd1.Parameters.AddWithValue("$gid", gid);
+                await cmd1.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using (var cmd2 = conn.CreateCommand())
+            {
+                cmd2.Transaction = tx;
+                cmd2.CommandText = "DELETE FROM Conversations WHERE ConversationId = $gid;";
+                cmd2.Parameters.AddWithValue("$gid", gid);
+                await cmd2.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<GroupConversation>> GetGroupsAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            var groups = new List<GroupConversation>();
+
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    c.ConversationId,
+                    COALESCE(c.Title, 'Group'),
+                    c.GroupKind,
+                    c.Version,
+                    c.AvatarColorHex,
+                    c.IsJoined,
+                    (SELECT m.Text FROM Messages m WHERE m.ConversationId = c.ConversationId ORDER BY m.TimestampUtcMs DESC LIMIT 1) AS LastText,
+                    (SELECT m.SenderName FROM Messages m WHERE m.ConversationId = c.ConversationId ORDER BY m.TimestampUtcMs DESC LIMIT 1) AS LastSender,
+                    (SELECT m.IsOutgoing FROM Messages m WHERE m.ConversationId = c.ConversationId ORDER BY m.TimestampUtcMs DESC LIMIT 1) AS LastOutgoing,
+                    (SELECT m.TimestampUtcMs FROM Messages m WHERE m.ConversationId = c.ConversationId ORDER BY m.TimestampUtcMs DESC LIMIT 1) AS LastMsgTs,
+                    (SELECT COUNT(*) FROM Messages m WHERE m.ConversationId = c.ConversationId AND m.IsOutgoing = 0 AND m.DeliveryState != $read) AS UnreadCount
+                FROM Conversations c
+                WHERE c.Kind = $groupKind AND c.IsJoined = 1
+                ORDER BY COALESCE(LastMsgTs, c.UpdatedAtUtcMs) DESC;
+                """;
+            cmd.Parameters.AddWithValue("$groupKind", (int)ConversationKind.Group);
+            cmd.Parameters.AddWithValue("$read", (int)MessageDeliveryState.Read);
+
+            var tempRows = new List<(Guid Id, string Title, GroupKind Kind, long Version, string Color, bool Joined, string? Preview, DateTimeOffset? LastTs, int Unread)>();
+            await using (var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var id = Guid.Parse(reader.GetString(0));
+                    var title = reader.GetString(1);
+                    var kind = (GroupKind)reader.GetInt32(2);
+                    var version = reader.GetInt64(3);
+                    var color = reader.GetString(4);
+                    var joined = reader.GetInt32(5) != 0;
+                    var lastText = reader.IsDBNull(6) ? null : reader.GetString(6);
+                    var lastSender = reader.IsDBNull(7) ? null : reader.GetString(7);
+                    var lastOutgoing = !reader.IsDBNull(8) && reader.GetInt32(8) != 0;
+                    var lastTs = reader.IsDBNull(9) ? (DateTimeOffset?)null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(9));
+                    var unread = reader.GetInt32(10);
+
+                    var preview = lastText is null
+                        ? null
+                        : lastOutgoing
+                            ? $"Вы: {lastText}"
+                            : (!string.IsNullOrWhiteSpace(lastSender) ? $"{lastSender}: {lastText}" : lastText);
+
+                    tempRows.Add((id, title, kind, version, color, joined, preview, lastTs, unread));
+                }
+            }
+
+            foreach (var row in tempRows)
+            {
+                var memberIds = new List<Guid>();
+                var memberNames = new Dictionary<Guid, string>();
+
+                await using var memCmd = conn.CreateCommand();
+                memCmd.CommandText = "SELECT PeerId, DisplayName FROM GroupMembers WHERE GroupId = $gid;";
+                memCmd.Parameters.AddWithValue("$gid", row.Id.ToString("D"));
+                await using var memReader = await memCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await memReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var pid = Guid.Parse(memReader.GetString(0));
+                    var name = memReader.GetString(1);
+                    memberIds.Add(pid);
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        memberNames[pid] = name;
+                    }
+                }
+
+                groups.Add(new GroupConversation
+                {
+                    GroupId = row.Id,
+                    Title = row.Title,
+                    Kind = row.Kind,
+                    Version = row.Version,
+                    AvatarColorHex = row.Color,
+                    IsJoined = row.Joined,
+                    MemberIds = memberIds,
+                    MemberNames = memberNames,
+                    LastMessagePreview = row.Preview,
+                    LastMessageAtUtc = row.LastTs,
+                    UnreadCount = row.Unread
+                });
+            }
+
+            return groups;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task<SqliteConnection> EnsureConnectionAsync(CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -390,7 +597,18 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
                 ConversationId TEXT PRIMARY KEY,
                 Kind INTEGER NOT NULL DEFAULT 0,
                 Title TEXT NULL,
-                UpdatedAtUtcMs INTEGER NOT NULL
+                UpdatedAtUtcMs INTEGER NOT NULL,
+                GroupKind INTEGER NOT NULL DEFAULT 0,
+                Version INTEGER NOT NULL DEFAULT 1,
+                AvatarColorHex TEXT NOT NULL DEFAULT '#CBA6F7',
+                IsJoined INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS GroupMembers (
+                GroupId TEXT NOT NULL,
+                PeerId TEXT NOT NULL,
+                DisplayName TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (GroupId, PeerId)
             );
 
             CREATE TABLE IF NOT EXISTS Messages (
@@ -410,8 +628,37 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
             """;
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
+        await EnsureColumnAsync(_connection, "Conversations", "GroupKind", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(_connection, "Conversations", "Version", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(_connection, "Conversations", "AvatarColorHex", "TEXT NOT NULL DEFAULT '#CBA6F7'", ct).ConfigureAwait(false);
+        await EnsureColumnAsync(_connection, "Conversations", "IsJoined", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
+
         _initialized = true;
         return _connection;
+    }
+
+    private static async Task EnsureColumnAsync(
+        SqliteConnection conn,
+        string tableName,
+        string columnName,
+        string columnDefinition,
+        CancellationToken ct)
+    {
+        await using var checkCmd = conn.CreateCommand();
+        checkCmd.CommandText = $"PRAGMA table_info({tableName});";
+        await using var reader = await checkCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        await reader.CloseAsync().ConfigureAwait(false);
+        await using var alterCmd = conn.CreateCommand();
+        alterCmd.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDefinition};";
+        await alterCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     private static ChatMessage ReadMessage(SqliteDataReader reader) => new()
