@@ -13,6 +13,7 @@
         ExtendClientAreaToDecorationsHint="True"
         ExtendClientAreaChromeHints="NoChrome"
         ExtendClientAreaTitleBarHeightHint="-1"
+        KeyDown="Window_KeyDown"
         WindowStartupLocation="CenterScreen">
 
   <Grid RowDefinitions="36,*">
@@ -444,7 +445,8 @@
     <!-- 4. Profile & Status Modal Overlay -->
     <Grid Grid.Column="0" Grid.ColumnSpan="3"
           IsVisible="{Binding IsProfileModalOpen}"
-          Background="#B007090E">
+          Background="#B007090E"
+          PointerPressed="ModalBackdrop_PointerPressed">
       <Border Background="#161A25"
               BorderBrush="#2B344B"
               BorderThickness="1"
@@ -452,7 +454,8 @@
               Padding="26"
               Width="420"
               HorizontalAlignment="Center"
-              VerticalAlignment="Center">
+              VerticalAlignment="Center"
+              PointerPressed="ModalCard_PointerPressed">
         <StackPanel Spacing="16">
           <TextBlock Text="Профиль и статус" FontSize="19" FontWeight="Bold" Foreground="#F8FAFC" />
 

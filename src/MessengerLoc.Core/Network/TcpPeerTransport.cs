@@ -61,7 +61,8 @@ public sealed class TcpPeerTransport : IAsyncDisposable
         byte[] payload,
         CancellationToken cancellationToken = default)
     {
-        var conn = await GetOrConnectAsync(peer, cancellationToken).ConfigureAwait(false);
+        var hadCached = _connections.TryGetValue(peer.PeerId, out var cached) && cached.IsConnected;
+        var conn = hadCached ? cached! : await GetOrConnectAsync(peer, cancellationToken).ConfigureAwait(false);
         if (conn is null)
         {
             return false;
@@ -74,10 +75,16 @@ public sealed class TcpPeerTransport : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _onLog?.Invoke($"TCP send failed to {peer.DisplayName}: {ex.Message}. Retrying once...");
             RemoveConnection(peer.PeerId, conn);
             await conn.DisposeAsync().ConfigureAwait(false);
 
+            if (!hadCached)
+            {
+                _onLog?.Invoke($"TCP send failed to {peer.DisplayName}: {ex.Message}");
+                return false;
+            }
+
+            _onLog?.Invoke($"TCP send failed to {peer.DisplayName}: {ex.Message}. Retrying once...");
             var retryConn = await GetOrConnectAsync(peer, cancellationToken).ConfigureAwait(false);
             if (retryConn is null)
             {
@@ -103,8 +110,9 @@ public sealed class TcpPeerTransport : IAsyncDisposable
         byte[] payload,
         CancellationToken cancellationToken = default)
     {
-        foreach (var (peerId, conn) in _connections)
+        var tasks = _connections.Select(async kvp =>
         {
+            var (peerId, conn) = kvp;
             try
             {
                 await conn.SendAsync(packetType, payload, cancellationToken).ConfigureAwait(false);
@@ -114,7 +122,9 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 RemoveConnection(peerId, conn);
                 await conn.DisposeAsync().ConfigureAwait(false);
             }
-        }
+        });
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
     private async Task<PeerConnection?> GetOrConnectAsync(PeerInfo peer, CancellationToken ct)
@@ -140,7 +150,7 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
             var client = new TcpClient();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
 
             await client.ConnectAsync(peer.EndPoint.Address, peer.EndPoint.Port, timeoutCts.Token)
                 .ConfigureAwait(false);

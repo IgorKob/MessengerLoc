@@ -12,6 +12,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private readonly MessengerNode _node;
     private readonly Dictionary<Guid, PeerItemViewModel> _peerIndex = new();
     private CancellationTokenSource? _typingResetCts;
+    private CancellationTokenSource? _loadConversationCts;
+    private Guid? _loadedConversationPeerId;
     private bool _sentTyping;
 
     [ObservableProperty] private string _localDisplayName = string.Empty;
@@ -69,7 +71,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     partial void OnSelectedPeerChanged(PeerItemViewModel? value)
     {
         OnPropertyChanged(nameof(HasSelectedPeer));
-        _ = LoadConversationAsync(value?.PeerId);
+        var nextId = value?.PeerId;
+        if (nextId == _loadedConversationPeerId && nextId.HasValue)
+        {
+            return;
+        }
+
+        _ = LoadConversationAsync(nextId);
     }
 
     partial void OnDraftTextChanged(string value)
@@ -79,13 +87,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             return;
         }
 
+        var targetPeerId = SelectedPeer.PeerId;
+
         if (string.IsNullOrEmpty(value))
         {
             _typingResetCts?.Cancel();
             if (_sentTyping)
             {
                 _sentTyping = false;
-                _ = _node.SendTypingAsync(SelectedPeer.PeerId, false);
+                RunBackground(() => _node.SendTypingAsync(targetPeerId, false));
             }
 
             return;
@@ -94,14 +104,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (!_sentTyping)
         {
             _sentTyping = true;
-            _ = _node.SendTypingAsync(SelectedPeer.PeerId, true);
+            RunBackground(() => _node.SendTypingAsync(targetPeerId, true));
         }
 
         _typingResetCts?.Cancel();
         _typingResetCts?.Dispose();
         _typingResetCts = new CancellationTokenSource();
         var ct = _typingResetCts.Token;
-        var targetPeerId = SelectedPeer.PeerId;
 
         _ = Task.Run(async () =>
         {
@@ -113,6 +122,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             }
             catch (OperationCanceledException)
             {
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[Typing Error] {ex.Message}");
             }
         }, ct);
     }
@@ -142,10 +155,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
-    private async Task SaveProfileAsync()
+    private void SaveProfile()
     {
-        await _node.UpdateProfileAsync(EditDisplayName, EditStatus, EditStatusText);
+        var name = string.IsNullOrWhiteSpace(EditDisplayName) ? LocalDisplayName : EditDisplayName.Trim();
+        var status = EditStatus == PeerStatus.Offline ? PeerStatus.Online : EditStatus;
+        var statusText = EditStatusText?.Trim() ?? string.Empty;
+
+        LocalDisplayName = name;
+        LocalStatus = status;
+        LocalStatusText = statusText;
         IsProfileModalOpen = false;
+
+        RunBackground(() => _node.UpdateProfileAsync(name, status, statusText));
     }
 
     [RelayCommand]
@@ -155,7 +176,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
-    private async Task SendMessageAsync()
+    private void SendMessage()
     {
         if (SelectedPeer is null)
         {
@@ -170,13 +191,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
         var peerId = SelectedPeer.PeerId;
         DraftText = string.Empty;
-
-        await _node.SendMessageAsync(peerId, text);
         ScrollToBottomRequested?.Invoke();
+
+        RunBackground(async () =>
+        {
+            await _node.SendMessageAsync(peerId, text).ConfigureAwait(false);
+        });
     }
 
     private async Task LoadConversationAsync(Guid? peerId)
     {
+        _loadConversationCts?.Cancel();
+        _loadConversationCts?.Dispose();
+        _loadConversationCts = new CancellationTokenSource();
+        var ct = _loadConversationCts.Token;
+
+        _loadedConversationPeerId = peerId;
         _node.SetActiveConversation(peerId);
         Messages.Clear();
 
@@ -185,21 +215,45 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             return;
         }
 
-        var history = await _node.GetConversationMessagesAsync(peerId.Value);
-        await Dispatcher.UIThread.InvokeAsync(() =>
+        try
         {
-            DateOnly? prevDate = null;
-            foreach (var msg in history)
+            var history = await Task.Run(
+                () => _node.GetConversationMessagesAsync(peerId.Value, cancellationToken: ct),
+                ct).ConfigureAwait(false);
+
+            if (ct.IsCancellationRequested)
             {
-                var vm = new MessageItemViewModel(msg, prevDate);
-                prevDate = DateOnly.FromDateTime(msg.TimestampUtc.ToLocalTime().DateTime);
-                Messages.Add(vm);
+                return;
             }
 
-            ScrollToBottomRequested?.Invoke();
-        });
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (ct.IsCancellationRequested || _loadedConversationPeerId != peerId)
+                {
+                    return;
+                }
 
-        await _node.MarkConversationReadAsync(peerId.Value);
+                Messages.Clear();
+                DateOnly? prevDate = null;
+                foreach (var msg in history)
+                {
+                    var vm = new MessageItemViewModel(msg, prevDate);
+                    prevDate = DateOnly.FromDateTime(msg.TimestampUtc.ToLocalTime().DateTime);
+                    Messages.Add(vm);
+                }
+
+                ScrollToBottomRequested?.Invoke();
+            });
+
+            RunBackground(() => _node.MarkConversationReadAsync(peerId.Value, ct));
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[LoadConversation Error] {ex.Message}");
+        }
     }
 
     private void SubscribeToNode()
@@ -260,12 +314,35 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
         _node.ProfileChanged += profile => Dispatcher.UIThread.Post(() => ApplyLocalProfile(profile));
 
-        _node.NetworkLog += line => Dispatcher.UIThread.Post(() =>
+        _node.NetworkLog += AppendLog;
+    }
+
+    private void AppendLog(string line)
+    {
+        Dispatcher.UIThread.Post(() =>
         {
             NetworkLogs.Insert(0, line);
             while (NetworkLogs.Count > 200)
             {
                 NetworkLogs.RemoveAt(NetworkLogs.Count - 1);
+            }
+        });
+    }
+
+    private void RunBackground(Func<Task> work)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await work().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[Async Error] {ex.Message}");
             }
         });
     }
@@ -314,19 +391,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             .ThenBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var selectedId = SelectedPeer?.PeerId;
-
-        FilteredPeers.Clear();
-        foreach (var item in ordered)
+        // Sync FilteredPeers in-place so SelectedPeer and ListBox containers are never wiped unnecessarily.
+        var targetSet = ordered.ToHashSet();
+        for (var i = FilteredPeers.Count - 1; i >= 0; i--)
         {
-            FilteredPeers.Add(item);
+            if (!targetSet.Contains(FilteredPeers[i]))
+            {
+                FilteredPeers.RemoveAt(i);
+            }
         }
 
-        if (selectedId.HasValue && _peerIndex.TryGetValue(selectedId.Value, out var keep) && FilteredPeers.Contains(keep))
+        for (var targetIdx = 0; targetIdx < ordered.Count; targetIdx++)
         {
-            if (!ReferenceEquals(SelectedPeer, keep))
+            var desired = ordered[targetIdx];
+            if (targetIdx < FilteredPeers.Count && ReferenceEquals(FilteredPeers[targetIdx], desired))
             {
-                SelectedPeer = keep;
+                continue;
+            }
+
+            var existingIdx = FilteredPeers.IndexOf(desired);
+            if (existingIdx >= 0)
+            {
+                FilteredPeers.Move(existingIdx, targetIdx);
+            }
+            else
+            {
+                FilteredPeers.Insert(targetIdx, desired);
             }
         }
     }
@@ -335,6 +425,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         _typingResetCts?.Cancel();
         _typingResetCts?.Dispose();
+        _loadConversationCts?.Cancel();
+        _loadConversationCts?.Dispose();
         await _node.DisposeAsync().ConfigureAwait(false);
     }
 }

@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Threading;
 using MessengerLoc.Core;
 using MessengerLoc.Core.Models;
 using MessengerLoc.Gui.ViewModels;
@@ -32,15 +33,33 @@ public partial class App : Application
 
             desktop.MainWindow = window;
 
-            desktop.Startup += async (_, _) =>
+            desktop.Startup += (_, _) =>
             {
-                await node.StartAsync();
-                vm.InitializeFromNode();
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await node.StartAsync().ConfigureAwait(false);
+                        Dispatcher.UIThread.Post(() => vm.InitializeFromNode());
+                    }
+                    catch (Exception ex)
+                    {
+                        Dispatcher.UIThread.Post(() =>
+                            vm.NetworkLogs.Insert(0, $"[Startup Error] {ex.Message}"));
+                    }
+                });
             };
 
             desktop.Exit += (_, _) =>
             {
-                vm.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                try
+                {
+                    Task.Run(() => vm.DisposeAsync().AsTask()).Wait(TimeSpan.FromMilliseconds(700));
+                }
+                catch
+                {
+                    // Never block UI shutdown on socket cleanup.
+                }
             };
         }
 

@@ -37,6 +37,28 @@ public partial class MainWindow : Window
         }
     }
 
+    private void Window_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && DataContext is MainWindowViewModel vm && vm.IsProfileModalOpen)
+        {
+            vm.CloseProfileModalCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void ModalBackdrop_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm && vm.IsProfileModalOpen)
+        {
+            vm.CloseProfileModalCommand.Execute(null);
+        }
+    }
+
+    private void ModalCard_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        e.Handled = true;
+    }
+
     private void TitleBar_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)

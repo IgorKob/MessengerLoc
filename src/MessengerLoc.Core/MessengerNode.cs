@@ -126,7 +126,11 @@ public sealed class MessengerNode : IAsyncDisposable
                 ConversationId = Profile.PeerId,
                 DeliveryState = MessageDeliveryState.Read
             });
-            await _transport.SendAsync(peer, PacketType.MessageAck, ack, cancellationToken).ConfigureAwait(false);
+            var sent = await _transport.SendAsync(peer, PacketType.MessageAck, ack, cancellationToken).ConfigureAwait(false);
+            if (!sent)
+            {
+                break;
+            }
         }
     }
 
