@@ -10,10 +10,10 @@ namespace MessengerLoc.Gui.ViewModels;
 public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly MessengerNode _node;
-    private readonly Dictionary<Guid, PeerItemViewModel> _peerIndex = new();
+    private readonly Dictionary<Guid, ConversationItemViewModel> _conversationIndex = new();
     private CancellationTokenSource? _typingResetCts;
     private CancellationTokenSource? _loadConversationCts;
-    private Guid? _loadedConversationPeerId;
+    private Guid? _loadedConversationId;
     private bool _sentTyping;
 
     [ObservableProperty] private string _localDisplayName = string.Empty;
@@ -23,27 +23,44 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _localEndpointText = string.Empty;
     [ObservableProperty] private int _onlinePeersCount;
     [ObservableProperty] private int _totalUnreadCount;
+    [ObservableProperty] private int _availableRoomsCount;
 
     [ObservableProperty] private string _searchQuery = string.Empty;
-    [ObservableProperty] private PeerItemViewModel? _selectedPeer;
+    [ObservableProperty] private int _categoryFilterIndex; // 0 = All, 1 = Direct, 2 = Groups
+    [ObservableProperty] private ConversationItemViewModel? _selectedConversation;
     [ObservableProperty] private string _draftText = string.Empty;
 
     [ObservableProperty] private int _activeTabIndex; // 0 = Chats, 1 = Network Inspector
+
+    // Profile modal
     [ObservableProperty] private bool _isProfileModalOpen;
     [ObservableProperty] private string _editDisplayName = string.Empty;
     [ObservableProperty] private PeerStatus _editStatus = PeerStatus.Online;
     [ObservableProperty] private string _editStatusText = string.Empty;
 
-    public ObservableCollection<PeerItemViewModel> FilteredPeers { get; } = [];
+    // Group modal
+    [ObservableProperty] private bool _isGroupModalOpen;
+    [ObservableProperty] private string _newGroupTitle = string.Empty;
+    [ObservableProperty] private bool _isPublicRoomSelected;
+
+    public ObservableCollection<ConversationItemViewModel> FilteredConversations { get; } = [];
     public ObservableCollection<MessageItemViewModel> Messages { get; } = [];
     public ObservableCollection<string> NetworkLogs { get; } = [];
+    public ObservableCollection<SelectablePeerViewModel> SelectablePeers { get; } = [];
+    public ObservableCollection<PublicRoomViewModel> AvailablePublicRooms { get; } = [];
 
     public IReadOnlyList<PeerStatus> AvailableStatuses { get; } =
         [PeerStatus.Online, PeerStatus.Away, PeerStatus.Busy];
 
-    public bool HasSelectedPeer => SelectedPeer is not null;
+    public bool HasSelectedConversation => SelectedConversation is not null;
+    public bool IsSelectedGroup => SelectedConversation?.IsGroup == true;
+    public bool HasAvailablePublicRooms => AvailablePublicRooms.Count > 0;
     public bool IsChatsTab => ActiveTabIndex == 0;
     public bool IsNetworkTab => ActiveTabIndex == 1;
+    public bool IsAllCategory => CategoryFilterIndex == 0;
+    public bool IsDirectCategory => CategoryFilterIndex == 1;
+    public bool IsGroupsCategory => CategoryFilterIndex == 2;
+    public bool IsPrivateGroupSelected => !IsPublicRoomSelected;
 
     public event Action? ScrollToBottomRequested;
 
@@ -57,10 +74,24 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         ApplyLocalProfile(_node.Profile);
         LocalEndpointText = $"{_node.LocalAddress}:{_node.ListeningPort}";
-        RebuildPeers(_node.GetPeers());
+        RebuildAllConversations();
+        RefreshPublicRooms();
     }
 
     partial void OnSearchQueryChanged(string value) => ApplyFilter();
+
+    partial void OnCategoryFilterIndexChanged(int value)
+    {
+        OnPropertyChanged(nameof(IsAllCategory));
+        OnPropertyChanged(nameof(IsDirectCategory));
+        OnPropertyChanged(nameof(IsGroupsCategory));
+        ApplyFilter();
+    }
+
+    partial void OnIsPublicRoomSelectedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsPrivateGroupSelected));
+    }
 
     partial void OnActiveTabIndexChanged(int value)
     {
@@ -68,11 +99,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(IsNetworkTab));
     }
 
-    partial void OnSelectedPeerChanged(PeerItemViewModel? value)
+    partial void OnSelectedConversationChanged(ConversationItemViewModel? value)
     {
-        OnPropertyChanged(nameof(HasSelectedPeer));
-        var nextId = value?.PeerId;
-        if (nextId == _loadedConversationPeerId && nextId.HasValue)
+        OnPropertyChanged(nameof(HasSelectedConversation));
+        OnPropertyChanged(nameof(IsSelectedGroup));
+
+        var nextId = value?.Id;
+        if (nextId == _loadedConversationId && nextId.HasValue)
         {
             return;
         }
@@ -82,12 +115,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     partial void OnDraftTextChanged(string value)
     {
-        if (SelectedPeer is null)
+        if (SelectedConversation is null)
         {
             return;
         }
 
-        var targetPeerId = SelectedPeer.PeerId;
+        var targetId = SelectedConversation.Id;
+        var isGroup = SelectedConversation.IsGroup;
 
         if (string.IsNullOrEmpty(value))
         {
@@ -95,7 +129,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             if (_sentTyping)
             {
                 _sentTyping = false;
-                RunBackground(() => _node.SendTypingAsync(targetPeerId, false));
+                RunBackground(() => isGroup
+                    ? _node.SendGroupTypingAsync(targetId, false)
+                    : _node.SendTypingAsync(targetId, false));
             }
 
             return;
@@ -104,7 +140,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (!_sentTyping)
         {
             _sentTyping = true;
-            RunBackground(() => _node.SendTypingAsync(targetPeerId, true));
+            RunBackground(() => isGroup
+                ? _node.SendGroupTypingAsync(targetId, true)
+                : _node.SendTypingAsync(targetId, true));
         }
 
         _typingResetCts?.Cancel();
@@ -118,7 +156,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             {
                 await Task.Delay(TimeSpan.FromSeconds(2.5), ct).ConfigureAwait(false);
                 _sentTyping = false;
-                await _node.SendTypingAsync(targetPeerId, false, ct).ConfigureAwait(false);
+                if (isGroup)
+                {
+                    await _node.SendGroupTypingAsync(targetId, false, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _node.SendTypingAsync(targetId, false, ct).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -136,6 +181,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (int.TryParse(indexText, out var idx))
         {
             ActiveTabIndex = idx;
+        }
+    }
+
+    [RelayCommand]
+    private void SetCategory(string indexText)
+    {
+        if (int.TryParse(indexText, out var idx))
+        {
+            CategoryFilterIndex = idx;
         }
     }
 
@@ -176,9 +230,92 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private void OpenGroupModal()
+    {
+        NewGroupTitle = string.Empty;
+        IsPublicRoomSelected = false;
+        SelectablePeers.Clear();
+        foreach (var peer in _node.GetPeers())
+        {
+            SelectablePeers.Add(new SelectablePeerViewModel(peer));
+        }
+
+        RefreshPublicRooms();
+        IsGroupModalOpen = true;
+    }
+
+    [RelayCommand]
+    private void CloseGroupModal()
+    {
+        IsGroupModalOpen = false;
+    }
+
+    [RelayCommand]
+    private void SetNewGroupKind(string isPublicText)
+    {
+        IsPublicRoomSelected = bool.TryParse(isPublicText, out var pub) && pub;
+    }
+
+    [RelayCommand]
+    private void CreateGroup()
+    {
+        var kind = IsPublicRoomSelected ? GroupKind.PublicRoom : GroupKind.Private;
+        var title = string.IsNullOrWhiteSpace(NewGroupTitle)
+            ? (kind == GroupKind.PublicRoom ? "#general" : "Новая группа")
+            : NewGroupTitle.Trim();
+        var members = SelectablePeers.Where(p => p.IsSelected).Select(p => p.PeerId).ToArray();
+
+        IsGroupModalOpen = false;
+        RunBackground(async () =>
+        {
+            var created = await _node.CreateGroupAsync(title, kind, members).ConfigureAwait(false);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_conversationIndex.TryGetValue(created.GroupId, out var vm))
+                {
+                    SelectedConversation = vm;
+                }
+            });
+        });
+    }
+
+    [RelayCommand]
+    private void JoinPublicRoom(Guid groupId)
+    {
+        IsGroupModalOpen = false;
+        RunBackground(async () =>
+        {
+            var joined = await _node.JoinPublicRoomAsync(groupId).ConfigureAwait(false);
+            if (joined is not null)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_conversationIndex.TryGetValue(joined.GroupId, out var vm))
+                    {
+                        SelectedConversation = vm;
+                    }
+                });
+            }
+        });
+    }
+
+    [RelayCommand]
+    private void LeaveSelectedGroup()
+    {
+        if (SelectedConversation is not { IsGroup: true } groupVm)
+        {
+            return;
+        }
+
+        var groupId = groupVm.Id;
+        SelectedConversation = null;
+        RunBackground(() => _node.LeaveGroupAsync(groupId));
+    }
+
+    [RelayCommand]
     private void SendMessage()
     {
-        if (SelectedPeer is null)
+        if (SelectedConversation is null)
         {
             return;
         }
@@ -189,28 +326,36 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             return;
         }
 
-        var peerId = SelectedPeer.PeerId;
+        var targetId = SelectedConversation.Id;
+        var isGroup = SelectedConversation.IsGroup;
         DraftText = string.Empty;
         ScrollToBottomRequested?.Invoke();
 
         RunBackground(async () =>
         {
-            await _node.SendMessageAsync(peerId, text).ConfigureAwait(false);
+            if (isGroup)
+            {
+                await _node.SendGroupMessageAsync(targetId, text).ConfigureAwait(false);
+            }
+            else
+            {
+                await _node.SendMessageAsync(targetId, text).ConfigureAwait(false);
+            }
         });
     }
 
-    private async Task LoadConversationAsync(Guid? peerId)
+    private async Task LoadConversationAsync(Guid? conversationId)
     {
         _loadConversationCts?.Cancel();
         _loadConversationCts?.Dispose();
         _loadConversationCts = new CancellationTokenSource();
         var ct = _loadConversationCts.Token;
 
-        _loadedConversationPeerId = peerId;
-        _node.SetActiveConversation(peerId);
+        _loadedConversationId = conversationId;
+        _node.SetActiveConversation(conversationId);
         Messages.Clear();
 
-        if (!peerId.HasValue)
+        if (!conversationId.HasValue)
         {
             return;
         }
@@ -218,7 +363,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         try
         {
             var history = await Task.Run(
-                () => _node.GetConversationMessagesAsync(peerId.Value, cancellationToken: ct),
+                () => _node.GetConversationMessagesAsync(conversationId.Value, cancellationToken: ct),
                 ct).ConfigureAwait(false);
 
             if (ct.IsCancellationRequested)
@@ -228,7 +373,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (ct.IsCancellationRequested || _loadedConversationPeerId != peerId)
+                if (ct.IsCancellationRequested || _loadedConversationId != conversationId)
                 {
                     return;
                 }
@@ -245,7 +390,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 ScrollToBottomRequested?.Invoke();
             });
 
-            RunBackground(() => _node.MarkConversationReadAsync(peerId.Value, ct));
+            RunBackground(() => _node.MarkConversationReadAsync(conversationId.Value, ct));
         }
         catch (OperationCanceledException)
         {
@@ -260,22 +405,48 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         _node.PeerUpdated += peer => Dispatcher.UIThread.Post(() =>
         {
-            if (_peerIndex.TryGetValue(peer.PeerId, out var existing))
+            if (_conversationIndex.TryGetValue(peer.PeerId, out var existing))
             {
-                existing.Apply(peer);
+                existing.ApplyPeer(peer);
             }
             else
             {
-                var created = new PeerItemViewModel(peer);
-                _peerIndex[peer.PeerId] = created;
+                _conversationIndex[peer.PeerId] = new ConversationItemViewModel(peer);
             }
 
             RefreshCountersAndFilter();
         });
 
+        _node.GroupUpdated += group => Dispatcher.UIThread.Post(() =>
+        {
+            if (_conversationIndex.TryGetValue(group.GroupId, out var existing))
+            {
+                existing.ApplyGroup(group);
+            }
+            else
+            {
+                _conversationIndex[group.GroupId] = new ConversationItemViewModel(group);
+            }
+
+            RefreshCountersAndFilter();
+        });
+
+        _node.GroupRemoved += groupId => Dispatcher.UIThread.Post(() =>
+        {
+            if (SelectedConversation?.Id == groupId)
+            {
+                SelectedConversation = null;
+            }
+
+            _conversationIndex.Remove(groupId);
+            RefreshCountersAndFilter();
+        });
+
+        _node.PublicRoomsChanged += () => Dispatcher.UIThread.Post(RefreshPublicRooms);
+
         _node.MessageReceived += msg => Dispatcher.UIThread.Post(() =>
         {
-            if (SelectedPeer?.PeerId == msg.ConversationId &&
+            if (SelectedConversation?.Id == msg.ConversationId &&
                 Messages.All(m => m.MessageId != msg.MessageId))
             {
                 DateOnly? prevDate = Messages.Count > 0
@@ -285,7 +456,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 ScrollToBottomRequested?.Invoke();
             }
 
-            RebuildPeers(_node.GetPeers());
+            RebuildAllConversations();
         });
 
         _node.MessageStateChanged += (msgId, state) => Dispatcher.UIThread.Post(() =>
@@ -299,22 +470,34 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
         _node.TypingChanged += (peerId, isTyping) => Dispatcher.UIThread.Post(() =>
         {
-            if (_peerIndex.TryGetValue(peerId, out var vm))
+            if (_conversationIndex.TryGetValue(peerId, out var vm))
             {
-                vm.IsTyping = isTyping;
-                vm.Apply(_node.GetPeer(peerId) ?? new PeerInfo
+                var peer = _node.GetPeer(peerId);
+                if (peer is not null)
                 {
-                    PeerId = peerId,
-                    DisplayName = vm.DisplayName,
-                    EndPoint = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0),
-                    IsTyping = isTyping
-                });
+                    vm.ApplyPeer(peer);
+                }
+                else
+                {
+                    vm.IsTyping = isTyping;
+                }
             }
         });
 
         _node.ProfileChanged += profile => Dispatcher.UIThread.Post(() => ApplyLocalProfile(profile));
-
         _node.NetworkLog += AppendLog;
+    }
+
+    private void RefreshPublicRooms()
+    {
+        AvailablePublicRooms.Clear();
+        foreach (var room in _node.GetAvailablePublicRooms())
+        {
+            AvailablePublicRooms.Add(new PublicRoomViewModel(room.GroupId, room.Title, room.MemberIds.Count, room.AvatarColorHex));
+        }
+
+        AvailableRoomsCount = AvailablePublicRooms.Count;
+        OnPropertyChanged(nameof(HasAvailablePublicRooms));
     }
 
     private void AppendLog(string line)
@@ -355,17 +538,29 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         LocalAvatarColorHex = profile.AvatarColorHex;
     }
 
-    private void RebuildPeers(IReadOnlyList<PeerInfo> snapshot)
+    private void RebuildAllConversations()
     {
-        foreach (var peer in snapshot)
+        foreach (var peer in _node.GetPeers())
         {
-            if (_peerIndex.TryGetValue(peer.PeerId, out var vm))
+            if (_conversationIndex.TryGetValue(peer.PeerId, out var vm))
             {
-                vm.Apply(peer);
+                vm.ApplyPeer(peer);
             }
             else
             {
-                _peerIndex[peer.PeerId] = new PeerItemViewModel(peer);
+                _conversationIndex[peer.PeerId] = new ConversationItemViewModel(peer);
+            }
+        }
+
+        foreach (var group in _node.GetGroups())
+        {
+            if (_conversationIndex.TryGetValue(group.GroupId, out var vm))
+            {
+                vm.ApplyGroup(group);
+            }
+            else
+            {
+                _conversationIndex[group.GroupId] = new ConversationItemViewModel(group);
             }
         }
 
@@ -374,49 +569,55 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     private void RefreshCountersAndFilter()
     {
-        OnlinePeersCount = _peerIndex.Values.Count(p => p.Status != PeerStatus.Offline);
-        TotalUnreadCount = _peerIndex.Values.Sum(p => p.UnreadCount);
+        OnlinePeersCount = _conversationIndex.Values.Count(p => !p.IsGroup && p.Status != PeerStatus.Offline);
+        TotalUnreadCount = _conversationIndex.Values.Sum(p => p.UnreadCount);
         ApplyFilter();
     }
 
     private void ApplyFilter()
     {
         var query = SearchQuery.Trim();
-        var ordered = _peerIndex.Values
-            .Where(p => string.IsNullOrEmpty(query) ||
-                        p.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                        p.EndPointText.Contains(query, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(p => p.Status == PeerStatus.Offline ? 1 : 0)
-            .ThenByDescending(p => p.LastMessageAtUtc ?? DateTimeOffset.MinValue)
-            .ThenBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase)
+        var ordered = _conversationIndex.Values
+            .Where(c => CategoryFilterIndex switch
+            {
+                1 => !c.IsGroup,
+                2 => c.IsGroup,
+                _ => true
+            })
+            .Where(c => string.IsNullOrEmpty(query) ||
+                        c.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                        c.EndPointText.Contains(query, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(c => c.IsOnline ? 0 : 1)
+            .ThenByDescending(c => c.LastMessageAtUtc ?? DateTimeOffset.MinValue)
+            .ThenBy(c => c.IsGroup ? 0 : 1)
+            .ThenBy(c => c.Title, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        // Sync FilteredPeers in-place so SelectedPeer and ListBox containers are never wiped unnecessarily.
         var targetSet = ordered.ToHashSet();
-        for (var i = FilteredPeers.Count - 1; i >= 0; i--)
+        for (var i = FilteredConversations.Count - 1; i >= 0; i--)
         {
-            if (!targetSet.Contains(FilteredPeers[i]))
+            if (!targetSet.Contains(FilteredConversations[i]))
             {
-                FilteredPeers.RemoveAt(i);
+                FilteredConversations.RemoveAt(i);
             }
         }
 
         for (var targetIdx = 0; targetIdx < ordered.Count; targetIdx++)
         {
             var desired = ordered[targetIdx];
-            if (targetIdx < FilteredPeers.Count && ReferenceEquals(FilteredPeers[targetIdx], desired))
+            if (targetIdx < FilteredConversations.Count && ReferenceEquals(FilteredConversations[targetIdx], desired))
             {
                 continue;
             }
 
-            var existingIdx = FilteredPeers.IndexOf(desired);
+            var existingIdx = FilteredConversations.IndexOf(desired);
             if (existingIdx >= 0)
             {
-                FilteredPeers.Move(existingIdx, targetIdx);
+                FilteredConversations.Move(existingIdx, targetIdx);
             }
             else
             {
-                FilteredPeers.Insert(targetIdx, desired);
+                FilteredConversations.Insert(targetIdx, desired);
             }
         }
     }

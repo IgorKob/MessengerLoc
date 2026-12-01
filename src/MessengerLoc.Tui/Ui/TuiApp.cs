@@ -13,10 +13,40 @@ public sealed class TuiApp : IAsyncDisposable
         Contacts,
         Filter,
         Composer,
-        ProfileModal
+        ProfileModal,
+        GroupModal
     }
 
-    private sealed record ToastMessage(string Title, string Body, RgbColor Accent, DateTimeOffset ExpiresAtUtc, Guid? TargetPeerId = null);
+    private enum SidebarCategory
+    {
+        All = 0,
+        Direct = 1,
+        Groups = 2
+    }
+
+    private sealed record ChatListEntry(
+        Guid Id,
+        ConversationKind Kind,
+        string Title,
+        string AvatarColorHex,
+        string Tag,
+        RgbColor TagColor,
+        string Subline,
+        RgbColor SublineColor,
+        int UnreadCount,
+        bool IsOnline,
+        bool IsTyping,
+        DateTimeOffset? LastMessageAtUtc,
+        PeerInfo? Peer,
+        GroupConversation? Group);
+
+    private sealed record ToastMessage(
+        string Title,
+        string Body,
+        RgbColor Accent,
+        DateTimeOffset ExpiresAtUtc,
+        Guid? TargetConversationId = null,
+        ConversationKind TargetKind = ConversationKind.Direct);
 
     private readonly record struct Rect(int X, int Y, int Width, int Height)
     {
@@ -36,12 +66,17 @@ public sealed class TuiApp : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
 
     private IReadOnlyList<PeerInfo> _allPeers = [];
-    private List<PeerInfo> _filteredPeers = [];
-    private Guid? _selectedPeerId;
+    private IReadOnlyList<GroupConversation> _allGroups = [];
+    private IReadOnlyList<GroupConversation> _publicRooms = [];
+    private List<ChatListEntry> _filteredEntries = [];
+
+    private Guid? _selectedConversationId;
+    private ConversationKind _selectedKind = ConversationKind.Direct;
     private List<ChatMessage> _activeMessages = [];
 
     private FocusArea _focus = FocusArea.Contacts;
     private FocusArea _focusBeforeModal = FocusArea.Contacts;
+    private SidebarCategory _category = SidebarCategory.All;
 
     private string _filterText = string.Empty;
     private int _contactsScrollOffset;
@@ -59,6 +94,13 @@ public sealed class TuiApp : IAsyncDisposable
     private PeerStatus _modalStatus = PeerStatus.Online;
     private string _modalStatusText = string.Empty;
 
+    // Group modal state
+    private int _groupModalSection; // 0 = title, 1 = kind, 2 = members
+    private string _groupModalTitle = string.Empty;
+    private GroupKind _groupModalKind = GroupKind.Private;
+    private readonly HashSet<Guid> _groupModalMembers = [];
+    private int _groupMemberCursor;
+
     private ToastMessage? _toast;
     private int _spinnerTick;
     private bool _dirty = true;
@@ -72,21 +114,18 @@ public sealed class TuiApp : IAsyncDisposable
     public async Task RunAsync()
     {
         using var console = new ConsoleNative();
-        _allPeers = _node.GetPeers();
-        ApplyFilter();
+        RefreshAllSnapshots();
 
         var lastSpinUpdate = DateTimeOffset.UtcNow;
 
         while (!_cts.IsCancellationRequested)
         {
-            // Drain all pending node events on UI thread.
             while (_uiQueue.Reader.TryRead(out var action))
             {
                 action();
                 _dirty = true;
             }
 
-            // Read all buffered keyboard and mouse events.
             foreach (var ev in _input.PollEvents())
             {
                 switch (ev)
@@ -107,35 +146,28 @@ public sealed class TuiApp : IAsyncDisposable
 
             var now = DateTimeOffset.UtcNow;
 
-            // Typing timeout check (stop typing indicator after 2.5s of idle).
             if (_sentTypingState && now - _lastKeyTypedUtc > TimeSpan.FromSeconds(2.5))
             {
                 _sentTypingState = false;
-                if (_selectedPeerId.HasValue)
-                {
-                    _ = _node.SendTypingAsync(_selectedPeerId.Value, false);
-                }
+                SendCurrentTyping(false);
             }
 
-            // Expire toast if needed.
             if (_toast is not null && now >= _toast.ExpiresAtUtc)
             {
                 _toast = null;
                 _dirty = true;
             }
 
-            // Advance typing spinner at ~10 Hz when any peer is typing.
             if (now - lastSpinUpdate >= TimeSpan.FromMilliseconds(100))
             {
                 lastSpinUpdate = now;
-                if (_allPeers.Any(p => p.IsTyping))
+                if (_allPeers.Any(p => p.IsTyping) || _allGroups.Any(g => g.TypingMembers.Count > 0))
                 {
                     _spinnerTick = (_spinnerTick + 1) % SpinnerFrames.Length;
                     _dirty = true;
                 }
             }
 
-            // Detect terminal resize safely.
             var (w, h) = GetWindowSizeSafe();
             if (w != _buffer.Width || h != _buffer.Height)
             {
@@ -158,21 +190,44 @@ public sealed class TuiApp : IAsyncDisposable
         _node.PeerUpdated += peer => _uiQueue.Writer.TryWrite(() =>
         {
             var prev = _allPeers.FirstOrDefault(p => p.PeerId == peer.PeerId);
-            _allPeers = _node.GetPeers();
-            ApplyFilter();
+            RefreshAllSnapshots();
 
             if ((prev is null || prev.Status == PeerStatus.Offline) && peer.Status != PeerStatus.Offline)
             {
-                ShowToast("Пир в сети", $"{peer.DisplayName} [{peer.ClientKind}] подключился", Theme.Online, peer.PeerId);
+                ShowToast("Пир в сети", $"{peer.DisplayName} [{peer.ClientKind}] подключился", Theme.Online, peer.PeerId, ConversationKind.Direct);
             }
         });
 
+        _node.GroupUpdated += group => _uiQueue.Writer.TryWrite(() =>
+        {
+            var prev = _allGroups.FirstOrDefault(g => g.GroupId == group.GroupId);
+            RefreshAllSnapshots();
+
+            if (prev is null)
+            {
+                ShowToast("Новая группа", $"{group.Title} ({group.MemberIds.Count} уч.)", Theme.Mauve, group.GroupId, ConversationKind.Group);
+            }
+        });
+
+        _node.GroupRemoved += groupId => _uiQueue.Writer.TryWrite(() =>
+        {
+            if (_selectedConversationId == groupId)
+            {
+                _selectedConversationId = null;
+                _activeMessages = [];
+                _node.SetActiveConversation(null);
+            }
+
+            RefreshAllSnapshots();
+        });
+
+        _node.PublicRoomsChanged += () => _uiQueue.Writer.TryWrite(RefreshAllSnapshots);
+
         _node.MessageReceived += msg => _uiQueue.Writer.TryWrite(() =>
         {
-            _allPeers = _node.GetPeers();
-            ApplyFilter();
+            RefreshAllSnapshots();
 
-            if (_selectedPeerId == msg.ConversationId)
+            if (_selectedConversationId == msg.ConversationId)
             {
                 if (_activeMessages.All(m => m.MessageId != msg.MessageId))
                 {
@@ -191,7 +246,10 @@ public sealed class TuiApp : IAsyncDisposable
             else if (!msg.IsOutgoing)
             {
                 var sender = _allPeers.FirstOrDefault(p => p.PeerId == msg.SenderId)?.DisplayName ?? msg.SenderName ?? "Peer";
-                ShowToast($"Сообщение от {sender}", msg.Text, Theme.Accent, msg.SenderId);
+                var title = msg.ConversationKind == ConversationKind.Group
+                    ? $"{_allGroups.FirstOrDefault(g => g.GroupId == msg.ConversationId)?.Title ?? "Группа"} · {sender}"
+                    : $"Сообщение от {sender}";
+                ShowToast(title, msg.Text, Theme.Accent, msg.ConversationId, msg.ConversationKind);
             }
         });
 
@@ -204,18 +262,26 @@ public sealed class TuiApp : IAsyncDisposable
             }
         });
 
-        _node.TypingChanged += (_, _) => _uiQueue.Writer.TryWrite(() =>
-        {
-            _allPeers = _node.GetPeers();
-            ApplyFilter();
-        });
-
+        _node.TypingChanged += (_, _) => _uiQueue.Writer.TryWrite(RefreshAllSnapshots);
         _node.ProfileChanged += _ => _uiQueue.Writer.TryWrite(() => _dirty = true);
     }
 
-    private void ShowToast(string title, string body, RgbColor accent, Guid? targetPeerId = null)
+    private void RefreshAllSnapshots()
     {
-        _toast = new ToastMessage(title, body, accent, DateTimeOffset.UtcNow.AddSeconds(4), targetPeerId);
+        _allPeers = _node.GetPeers();
+        _allGroups = _node.GetGroups();
+        _publicRooms = _node.GetAvailablePublicRooms();
+        ApplyFilter();
+    }
+
+    private void ShowToast(
+        string title,
+        string body,
+        RgbColor accent,
+        Guid? targetConversationId = null,
+        ConversationKind targetKind = ConversationKind.Direct)
+    {
+        _toast = new ToastMessage(title, body, accent, DateTimeOffset.UtcNow.AddSeconds(4), targetConversationId, targetKind);
     }
 
     private async Task HandleMouseAsync(MouseInputEvent mouse)
@@ -257,31 +323,129 @@ public sealed class TuiApp : IAsyncDisposable
 
     private void ApplyFilter()
     {
-        if (string.IsNullOrWhiteSpace(_filterText))
+        var query = _filterText.Trim();
+        var entries = new List<ChatListEntry>();
+
+        if (_category is SidebarCategory.All or SidebarCategory.Groups)
         {
-            _filteredPeers = [.. _allPeers];
-            return;
+            foreach (var group in _allGroups)
+            {
+                if (!string.IsNullOrEmpty(query) &&
+                    !group.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var isTyping = group.TypingMembers.Count > 0;
+                string subline;
+                RgbColor subColor;
+                if (isTyping)
+                {
+                    subline = $"{SpinnerFrames[_spinnerTick]} {string.Join(", ", group.TypingMembers)}...";
+                    subColor = Theme.Accent;
+                }
+                else if (!string.IsNullOrWhiteSpace(group.LastMessagePreview))
+                {
+                    subline = group.LastMessagePreview.Replace('\n', ' ');
+                    subColor = Theme.TextSecondary;
+                }
+                else
+                {
+                    subline = $"{group.MemberIds.Count} уч.";
+                    subColor = Theme.TextMuted;
+                }
+
+                entries.Add(new ChatListEntry(
+                    group.GroupId,
+                    ConversationKind.Group,
+                    group.Title,
+                    group.AvatarColorHex,
+                    group.Kind == GroupKind.PublicRoom ? "[LAN]" : "[GRP]",
+                    group.Kind == GroupKind.PublicRoom ? Theme.Teal : Theme.Mauve,
+                    subline,
+                    subColor,
+                    group.UnreadCount,
+                    IsOnline: true,
+                    IsTyping: isTyping,
+                    group.LastMessageAtUtc,
+                    Peer: null,
+                    Group: group));
+            }
         }
 
-        var query = _filterText.Trim();
-        _filteredPeers = _allPeers
-            .Where(p => p.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                        p.EndPoint.ToString().Contains(query, StringComparison.OrdinalIgnoreCase))
+        if (_category is SidebarCategory.All or SidebarCategory.Direct)
+        {
+            foreach (var peer in _allPeers)
+            {
+                if (!string.IsNullOrEmpty(query) &&
+                    !peer.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                    !peer.EndPoint.ToString().Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var (_, _, statusLabel) = GetStatusStyle(peer.Status);
+                string subline;
+                RgbColor subColor;
+                if (peer.IsTyping)
+                {
+                    subline = $"{SpinnerFrames[_spinnerTick]} печатает...";
+                    subColor = Theme.Accent;
+                }
+                else if (!string.IsNullOrWhiteSpace(peer.LastMessagePreview))
+                {
+                    subline = peer.LastMessagePreview.Replace('\n', ' ');
+                    subColor = Theme.TextSecondary;
+                }
+                else if (!string.IsNullOrWhiteSpace(peer.StatusText))
+                {
+                    subline = peer.StatusText;
+                    subColor = Theme.TextMuted;
+                }
+                else
+                {
+                    subline = statusLabel;
+                    subColor = Theme.TextMuted;
+                }
+
+                entries.Add(new ChatListEntry(
+                    peer.PeerId,
+                    ConversationKind.Direct,
+                    peer.DisplayName,
+                    peer.AvatarColorHex,
+                    peer.ClientKind == ClientKind.Unknown ? string.Empty : $"[{peer.ClientKind}]",
+                    peer.ClientKind == ClientKind.Gui ? Theme.Mauve : Theme.Teal,
+                    subline,
+                    subColor,
+                    peer.UnreadCount,
+                    IsOnline: peer.Status != PeerStatus.Offline,
+                    IsTyping: peer.IsTyping,
+                    peer.LastMessageAtUtc,
+                    Peer: peer,
+                    Group: null));
+            }
+        }
+
+        _filteredEntries = entries
+            .OrderBy(e => e.IsOnline ? 0 : 1)
+            .ThenByDescending(e => e.LastMessageAtUtc ?? DateTimeOffset.MinValue)
+            .ThenBy(e => e.Kind == ConversationKind.Group ? 0 : 1)
+            .ThenBy(e => e.Title, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
 
-    private async Task SelectPeerAsync(Guid peerId, bool focusComposer)
+    private async Task SelectConversationAsync(Guid conversationId, ConversationKind kind, bool focusComposer)
     {
-        _selectedPeerId = peerId;
+        _selectedConversationId = conversationId;
+        _selectedKind = kind;
         _chatScrollFromBottom = 0;
-        _node.SetActiveConversation(peerId);
+        _node.SetActiveConversation(conversationId);
 
-        var history = await _node.GetConversationMessagesAsync(peerId).ConfigureAwait(false);
+        var history = await _node.GetConversationMessagesAsync(conversationId).ConfigureAwait(false);
         _activeMessages = [.. history];
 
-        await _node.MarkConversationReadAsync(peerId).ConfigureAwait(false);
-        _allPeers = _node.GetPeers();
-        ApplyFilter();
+        await _node.MarkConversationReadAsync(conversationId).ConfigureAwait(false);
+        RefreshAllSnapshots();
 
         if (focusComposer)
         {
@@ -303,15 +467,27 @@ public sealed class TuiApp : IAsyncDisposable
             return;
         }
 
+        if (_focus == FocusArea.GroupModal)
+        {
+            await HandleGroupModalKeyAsync(key).ConfigureAwait(false);
+            return;
+        }
+
         if (key.Key == ConsoleKey.F2)
         {
             OpenProfileModal();
             return;
         }
 
+        if (key.Key == ConsoleKey.F3)
+        {
+            OpenGroupModal();
+            return;
+        }
+
         if (key.Key == ConsoleKey.Tab)
         {
-            if (_selectedPeerId.HasValue)
+            if (_selectedConversationId.HasValue)
             {
                 _focus = _focus == FocusArea.Composer ? FocusArea.Contacts : FocusArea.Composer;
             }
@@ -376,29 +552,31 @@ public sealed class TuiApp : IAsyncDisposable
             return;
         }
 
-        if (_filteredPeers.Count == 0)
+        if (_filteredEntries.Count == 0)
         {
             return;
         }
 
-        var currentIdx = _selectedPeerId.HasValue
-            ? _filteredPeers.FindIndex(p => p.PeerId == _selectedPeerId.Value)
+        var currentIdx = _selectedConversationId.HasValue
+            ? _filteredEntries.FindIndex(e => e.Id == _selectedConversationId.Value)
             : -1;
 
         if (key.Key == ConsoleKey.DownArrow)
         {
-            var nextIdx = currentIdx < 0 ? 0 : Math.Min(_filteredPeers.Count - 1, currentIdx + 1);
-            await SelectPeerAsync(_filteredPeers[nextIdx].PeerId, focusComposer: false).ConfigureAwait(false);
+            var nextIdx = currentIdx < 0 ? 0 : Math.Min(_filteredEntries.Count - 1, currentIdx + 1);
+            var target = _filteredEntries[nextIdx];
+            await SelectConversationAsync(target.Id, target.Kind, focusComposer: false).ConfigureAwait(false);
         }
         else if (key.Key == ConsoleKey.UpArrow)
         {
             var prevIdx = currentIdx <= 0 ? 0 : currentIdx - 1;
-            await SelectPeerAsync(_filteredPeers[prevIdx].PeerId, focusComposer: false).ConfigureAwait(false);
+            var target = _filteredEntries[prevIdx];
+            await SelectConversationAsync(target.Id, target.Kind, focusComposer: false).ConfigureAwait(false);
         }
         else if (key.Key == ConsoleKey.Enter)
         {
-            var target = currentIdx >= 0 ? _filteredPeers[currentIdx] : _filteredPeers[0];
-            await SelectPeerAsync(target.PeerId, focusComposer: true).ConfigureAwait(false);
+            var target = currentIdx >= 0 ? _filteredEntries[currentIdx] : _filteredEntries[0];
+            await SelectConversationAsync(target.Id, target.Kind, focusComposer: true).ConfigureAwait(false);
         }
     }
 
@@ -440,7 +618,7 @@ public sealed class TuiApp : IAsyncDisposable
             return;
         }
 
-        if (key.Key == ConsoleKey.Enter && !_selectedPeerId.HasValue)
+        if (key.Key == ConsoleKey.Enter && !_selectedConversationId.HasValue)
         {
             return;
         }
@@ -502,7 +680,7 @@ public sealed class TuiApp : IAsyncDisposable
     private async Task SendCurrentComposerAsync()
     {
         var text = _composer.ToString().Trim();
-        if (text.Length == 0 || !_selectedPeerId.HasValue)
+        if (text.Length == 0 || !_selectedConversationId.HasValue)
         {
             return;
         }
@@ -512,16 +690,24 @@ public sealed class TuiApp : IAsyncDisposable
         if (_sentTypingState)
         {
             _sentTypingState = false;
-            await _node.SendTypingAsync(_selectedPeerId.Value, false).ConfigureAwait(false);
+            SendCurrentTyping(false);
         }
 
-        await _node.SendMessageAsync(_selectedPeerId.Value, text).ConfigureAwait(false);
+        if (_selectedKind == ConversationKind.Group)
+        {
+            await _node.SendGroupMessageAsync(_selectedConversationId.Value, text).ConfigureAwait(false);
+        }
+        else
+        {
+            await _node.SendMessageAsync(_selectedConversationId.Value, text).ConfigureAwait(false);
+        }
+
         _chatScrollFromBottom = 0;
     }
 
     private void NotifyTyping()
     {
-        if (!_selectedPeerId.HasValue)
+        if (!_selectedConversationId.HasValue)
         {
             return;
         }
@@ -530,18 +716,46 @@ public sealed class TuiApp : IAsyncDisposable
         if (!_sentTypingState)
         {
             _sentTypingState = true;
-            _ = _node.SendTypingAsync(_selectedPeerId.Value, true);
+            SendCurrentTyping(true);
+        }
+    }
+
+    private void SendCurrentTyping(bool isTyping)
+    {
+        if (!_selectedConversationId.HasValue)
+        {
+            return;
+        }
+
+        if (_selectedKind == ConversationKind.Group)
+        {
+            _ = _node.SendGroupTypingAsync(_selectedConversationId.Value, isTyping);
+        }
+        else
+        {
+            _ = _node.SendTypingAsync(_selectedConversationId.Value, isTyping);
         }
     }
 
     private void OpenProfileModal()
     {
-        _focusBeforeModal = _focus;
+        _focusBeforeModal = _focus is FocusArea.ProfileModal or FocusArea.GroupModal ? FocusArea.Contacts : _focus;
         _focus = FocusArea.ProfileModal;
         _modalFieldIndex = 0;
         _modalName = _node.Profile.DisplayName;
         _modalStatus = _node.Profile.Status == PeerStatus.Offline ? PeerStatus.Online : _node.Profile.Status;
         _modalStatusText = _node.Profile.StatusText;
+    }
+
+    private void OpenGroupModal()
+    {
+        _focusBeforeModal = _focus is FocusArea.ProfileModal or FocusArea.GroupModal ? FocusArea.Contacts : _focus;
+        _focus = FocusArea.GroupModal;
+        _groupModalSection = 0;
+        _groupModalTitle = string.Empty;
+        _groupModalKind = GroupKind.Private;
+        _groupModalMembers.Clear();
+        _groupMemberCursor = 0;
     }
 
     private async Task HandleModalKeyAsync(ConsoleKeyInfo key)
@@ -600,6 +814,103 @@ public sealed class TuiApp : IAsyncDisposable
         }
     }
 
+    private async Task HandleGroupModalKeyAsync(ConsoleKeyInfo key)
+    {
+        if (key.Key == ConsoleKey.Escape)
+        {
+            _focus = _focusBeforeModal;
+            return;
+        }
+
+        if (key.Key == ConsoleKey.Tab)
+        {
+            _groupModalSection = (_groupModalSection + 1) % 3;
+            return;
+        }
+
+        if (key.Key == ConsoleKey.Enter)
+        {
+            await CreateGroupFromModalAsync().ConfigureAwait(false);
+            return;
+        }
+
+        switch (_groupModalSection)
+        {
+            case 0:
+                if (key.Key == ConsoleKey.Backspace && _groupModalTitle.Length > 0)
+                {
+                    _groupModalTitle = _groupModalTitle[..^1];
+                }
+                else if (key.Key == ConsoleKey.DownArrow)
+                {
+                    _groupModalSection = 1;
+                }
+                else if (!char.IsControl(key.KeyChar) && _groupModalTitle.Length < 36)
+                {
+                    _groupModalTitle += key.KeyChar;
+                }
+
+                break;
+
+            case 1:
+                if (key.Key is ConsoleKey.LeftArrow or ConsoleKey.RightArrow or ConsoleKey.Spacebar)
+                {
+                    _groupModalKind = _groupModalKind == GroupKind.Private
+                        ? GroupKind.PublicRoom
+                        : GroupKind.Private;
+                }
+                else if (key.Key == ConsoleKey.DownArrow)
+                {
+                    _groupModalSection = 2;
+                }
+                else if (key.Key == ConsoleKey.UpArrow)
+                {
+                    _groupModalSection = 0;
+                }
+
+                break;
+
+            case 2:
+                if (_allPeers.Count == 0) return;
+                if (key.Key == ConsoleKey.DownArrow)
+                {
+                    _groupMemberCursor = Math.Min(_allPeers.Count - 1, _groupMemberCursor + 1);
+                }
+                else if (key.Key == ConsoleKey.UpArrow)
+                {
+                    if (_groupMemberCursor == 0)
+                    {
+                        _groupModalSection = 1;
+                    }
+                    else
+                    {
+                        _groupMemberCursor--;
+                    }
+                }
+                else if (key.Key == ConsoleKey.Spacebar)
+                {
+                    var pid = _allPeers[_groupMemberCursor].PeerId;
+                    if (!_groupModalMembers.Remove(pid))
+                    {
+                        _groupModalMembers.Add(pid);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private async Task CreateGroupFromModalAsync()
+    {
+        var title = string.IsNullOrWhiteSpace(_groupModalTitle)
+            ? (_groupModalKind == GroupKind.PublicRoom ? "#general" : "Новая группа")
+            : _groupModalTitle.Trim();
+
+        var created = await _node.CreateGroupAsync(title, _groupModalKind, _groupModalMembers).ConfigureAwait(false);
+        _focus = FocusArea.Composer;
+        await SelectConversationAsync(created.GroupId, ConversationKind.Group, focusComposer: true).ConfigureAwait(false);
+    }
+
     private void RenderFrame(int width, int height)
     {
         _hitTargets.Clear();
@@ -610,7 +921,7 @@ public sealed class TuiApp : IAsyncDisposable
 
         var bodyTop = 3;
         var bodyHeight = Math.Max(6, height - 4);
-        var sidebarWidth = Math.Clamp((int)(width * 0.30), 26, 40);
+        var sidebarWidth = Math.Clamp((int)(width * 0.30), 28, 42);
         var chatWidth = Math.Max(20, width - sidebarWidth);
 
         RenderSidebar(0, bodyTop, sidebarWidth, bodyHeight);
@@ -626,24 +937,25 @@ public sealed class TuiApp : IAsyncDisposable
         {
             RenderProfileModal(width, height);
         }
+        else if (_focus == FocusArea.GroupModal)
+        {
+            RenderGroupModal(width, height);
+        }
     }
 
     private void RenderHeader(int width)
     {
         DrawingPrimitives.FillRect(_buffer, 0, 0, width, 3, Theme.BgHeader);
 
-        // Bottom accent separator
         for (var x = 0; x < width; x++)
         {
             _buffer.SetCell(x, 2, '─', Theme.BorderIdle, Theme.BgHeader);
         }
 
-        // Brand left
         DrawingPrimitives.DrawText(_buffer, 2, 1, "◈", Theme.Accent, Theme.BgHeader, 1, CellStyle.Bold);
         DrawingPrimitives.DrawText(_buffer, 4, 1, "MessengerLoc", Theme.TextPrimary, Theme.BgHeader, 16, CellStyle.Bold);
         DrawingPrimitives.DrawBadge(_buffer, 17, 1, "LAN P2P", Theme.Mauve, Theme.BgSurface);
 
-        // Self profile + network stats right
         var profile = _node.Profile;
         var (statusIcon, statusColor, statusName) = GetStatusStyle(profile.Status);
         var onlineCount = _allPeers.Count(p => p.Status != PeerStatus.Offline);
@@ -654,7 +966,6 @@ public sealed class TuiApp : IAsyncDisposable
         DrawingPrimitives.DrawText(_buffer, startX, 1, statusIcon.ToString(), statusColor, Theme.BgHeader, 1, CellStyle.Bold);
         DrawingPrimitives.DrawText(_buffer, startX + 2, 1, profileLabel, Theme.TextPrimary, Theme.BgHeader, width - startX - 4, CellStyle.Bold);
 
-        // Make self profile clickable to open the F2 status/profile modal
         RegisterClick(startX, 0, Math.Min(width - startX, profileLabel.Length + 3), 3, () =>
         {
             OpenProfileModal();
@@ -674,7 +985,19 @@ public sealed class TuiApp : IAsyncDisposable
         var focused = _focus is FocusArea.Contacts or FocusArea.Filter;
         var border = focused ? Theme.BorderFocus : Theme.BorderIdle;
 
-        DrawingPrimitives.DrawRoundedBox(_buffer, x, y, width, height, border, Theme.BgPanel, "Contacts", focused ? Theme.Accent : Theme.TextSecondary);
+        DrawingPrimitives.DrawRoundedBox(_buffer, x, y, width, height, border, Theme.BgPanel, "Chats", focused ? Theme.Accent : Theme.TextSecondary);
+
+        // "+ Group" button in top-right of sidebar border
+        var roomHint = _publicRooms.Count > 0 ? $" +Группа ({_publicRooms.Count}) " : " +Группа ";
+        var addBtnX = Math.Max(x + 9, x + width - roomHint.Length - 2);
+        var addBtnBg = _publicRooms.Count > 0 ? Theme.Away : Theme.BgSurface;
+        var addBtnFg = _publicRooms.Count > 0 ? Theme.TextDark : Theme.Accent;
+        DrawingPrimitives.DrawText(_buffer, addBtnX, y, roomHint, addBtnFg, addBtnBg, roomHint.Length, CellStyle.Bold);
+        RegisterClick(addBtnX, y, roomHint.Length, 1, () =>
+        {
+            OpenGroupModal();
+            return Task.CompletedTask;
+        });
 
         var innerW = Math.Max(4, width - 2);
         var filterBorder = _focus == FocusArea.Filter ? Theme.BorderFocus : Theme.BorderIdle;
@@ -686,7 +1009,7 @@ public sealed class TuiApp : IAsyncDisposable
         });
 
         var filterPlaceholder = _filterText.Length == 0 && _focus != FocusArea.Filter;
-        var filterDisplay = filterPlaceholder ? "/ Поиск контактов..." : $"/ {_filterText}";
+        var filterDisplay = filterPlaceholder ? "/ Поиск чатов..." : $"/ {_filterText}";
         if (_focus == FocusArea.Filter)
         {
             filterDisplay += "▌";
@@ -701,7 +1024,14 @@ public sealed class TuiApp : IAsyncDisposable
             Theme.BgBase,
             innerW - 2);
 
-        var listTop = y + 4;
+        // Category pills row
+        var catY = y + 4;
+        var cx = x + 2;
+        cx += DrawCategoryPill(cx, catY, x + width - 1, "Все", SidebarCategory.All);
+        cx += DrawCategoryPill(cx, catY, x + width - 1, "Личные", SidebarCategory.Direct);
+        DrawCategoryPill(cx, catY, x + width - 1, "Группы", SidebarCategory.Groups);
+
+        var listTop = y + 5;
         var listBottom = y + height - 1;
         var availableRows = listBottom - listTop;
         const int cardHeight = 3;
@@ -709,7 +1039,7 @@ public sealed class TuiApp : IAsyncDisposable
 
         RegisterMouse(x, listTop, width, Math.Max(1, availableRows), action =>
         {
-            var maxScroll = Math.Max(0, _filteredPeers.Count - maxCards);
+            var maxScroll = Math.Max(0, _filteredEntries.Count - maxCards);
             if (action == MouseAction.WheelUp)
             {
                 _contactsScrollOffset = Math.Max(0, _contactsScrollOffset - 1);
@@ -722,17 +1052,17 @@ public sealed class TuiApp : IAsyncDisposable
             return Task.CompletedTask;
         });
 
-        if (_filteredPeers.Count == 0)
+        if (_filteredEntries.Count == 0)
         {
-            var msg = _allPeers.Count == 0 ? "Поиск пиров в LAN..." : "Никого не найдено";
+            var msg = _allPeers.Count == 0 && _allGroups.Count == 0 ? "Поиск пиров в LAN..." : "Нет чатов";
             DrawingPrimitives.DrawText(_buffer, x + 3, listTop + 1, msg, Theme.TextMuted, Theme.BgPanel, innerW - 4, CellStyle.Italic);
             return;
         }
 
-        var maxScrollOffset = Math.Max(0, _filteredPeers.Count - maxCards);
+        var maxScrollOffset = Math.Max(0, _filteredEntries.Count - maxCards);
         _contactsScrollOffset = Math.Clamp(_contactsScrollOffset, 0, maxScrollOffset);
-        var selectedIdx = _selectedPeerId.HasValue
-            ? _filteredPeers.FindIndex(p => p.PeerId == _selectedPeerId.Value)
+        var selectedIdx = _selectedConversationId.HasValue
+            ? _filteredEntries.FindIndex(e => e.Id == _selectedConversationId.Value)
             : -1;
         if (selectedIdx >= 0 && _focus == FocusArea.Contacts)
         {
@@ -748,17 +1078,18 @@ public sealed class TuiApp : IAsyncDisposable
 
         var scrollOffset = _contactsScrollOffset;
 
-        for (var i = 0; i < maxCards && i + scrollOffset < _filteredPeers.Count; i++)
+        for (var i = 0; i < maxCards && i + scrollOffset < _filteredEntries.Count; i++)
         {
-            var peer = _filteredPeers[i + scrollOffset];
+            var entry = _filteredEntries[i + scrollOffset];
             var cardY = listTop + (i * cardHeight);
-            var isSelected = peer.PeerId == _selectedPeerId;
+            var isSelected = entry.Id == _selectedConversationId;
             var cardBg = isSelected ? Theme.BgSelected : Theme.BgPanel;
 
             DrawingPrimitives.FillRect(_buffer, x + 1, cardY, innerW, 2, cardBg);
 
-            var capturedPeerId = peer.PeerId;
-            RegisterClick(x + 1, cardY, innerW, 2, () => SelectPeerAsync(capturedPeerId, focusComposer: true));
+            var capturedId = entry.Id;
+            var capturedKind = entry.Kind;
+            RegisterClick(x + 1, cardY, innerW, 2, () => SelectConversationAsync(capturedId, capturedKind, focusComposer: true));
 
             if (isSelected)
             {
@@ -766,61 +1097,43 @@ public sealed class TuiApp : IAsyncDisposable
                 _buffer.SetCell(x + 1, cardY + 1, '┃', Theme.Accent, cardBg, CellStyle.Bold);
             }
 
-            // Line 1: Avatar + Name + Client badge + Unread badge
-            var avatarBg = RgbColor.FromHex(peer.AvatarColorHex, Theme.Accent);
-            var initials = UserProfile.GetInitials(peer.DisplayName);
+            var avatarBg = RgbColor.FromHex(entry.AvatarColorHex, Theme.Accent);
+            var initials = entry.Kind == ConversationKind.Group
+                ? $"#{UserProfile.GetInitials(entry.Title)[..1]}"
+                : UserProfile.GetInitials(entry.Title);
             DrawingPrimitives.DrawBadge(_buffer, x + 2, cardY, initials, Theme.TextDark, avatarBg);
 
-            var unreadText = peer.UnreadCount > 0 ? $" {peer.UnreadCount} " : string.Empty;
-            var clientTag = peer.ClientKind == ClientKind.Unknown ? string.Empty : $"[{peer.ClientKind}]";
-            var rightReserve = unreadText.Length + clientTag.Length + 2;
+            var unreadText = entry.UnreadCount > 0 ? $" {entry.UnreadCount} " : string.Empty;
+            var rightReserve = unreadText.Length + entry.Tag.Length + 2;
             var nameMaxW = Math.Max(4, innerW - 7 - rightReserve);
 
-            DrawingPrimitives.DrawText(_buffer, x + 7, cardY, peer.DisplayName, Theme.TextPrimary, cardBg, nameMaxW, CellStyle.Bold);
+            DrawingPrimitives.DrawText(_buffer, x + 7, cardY, entry.Title, Theme.TextPrimary, cardBg, nameMaxW, CellStyle.Bold);
 
-            if (clientTag.Length > 0)
+            if (entry.Tag.Length > 0)
             {
-                var tagX = x + innerW - unreadText.Length - clientTag.Length - (unreadText.Length > 0 ? 1 : 0);
-                var tagColor = peer.ClientKind == ClientKind.Gui ? Theme.Mauve : Theme.Teal;
-                DrawingPrimitives.DrawText(_buffer, tagX, cardY, clientTag, tagColor, cardBg, clientTag.Length);
+                var tagX = x + innerW - unreadText.Length - entry.Tag.Length - (unreadText.Length > 0 ? 1 : 0);
+                DrawingPrimitives.DrawText(_buffer, tagX, cardY, entry.Tag, entry.TagColor, cardBg, entry.Tag.Length);
             }
 
-            if (peer.UnreadCount > 0)
+            if (entry.UnreadCount > 0)
             {
                 var badgeX = x + innerW - unreadText.Length;
                 DrawingPrimitives.DrawText(_buffer, badgeX, cardY, unreadText, Theme.TextDark, Theme.Accent, unreadText.Length, CellStyle.Bold);
             }
 
-            // Line 2: Status dot + typing or preview
-            var (dot, dotColor, statusLabel) = GetStatusStyle(peer.Status);
-            DrawingPrimitives.DrawText(_buffer, x + 7, cardY + 1, dot.ToString(), dotColor, cardBg, 1, CellStyle.Bold);
-
-            string subLine;
-            RgbColor subColor;
-            if (peer.IsTyping)
+            if (entry.Kind == ConversationKind.Group)
             {
-                subLine = $"{SpinnerFrames[_spinnerTick]} печатает...";
-                subColor = Theme.Accent;
+                var icon = entry.Group?.Kind == GroupKind.PublicRoom ? '#' : '◈';
+                DrawingPrimitives.DrawText(_buffer, x + 7, cardY + 1, icon.ToString(), entry.TagColor, cardBg, 1, CellStyle.Bold);
             }
-            else if (!string.IsNullOrWhiteSpace(peer.LastMessagePreview))
+            else if (entry.Peer is not null)
             {
-                subLine = peer.LastMessagePreview.Replace('\n', ' ');
-                subColor = Theme.TextSecondary;
-            }
-            else if (!string.IsNullOrWhiteSpace(peer.StatusText))
-            {
-                subLine = peer.StatusText;
-                subColor = Theme.TextMuted;
-            }
-            else
-            {
-                subLine = statusLabel;
-                subColor = Theme.TextMuted;
+                var (dot, dotColor, _) = GetStatusStyle(entry.Peer.Status);
+                DrawingPrimitives.DrawText(_buffer, x + 7, cardY + 1, dot.ToString(), dotColor, cardBg, 1, CellStyle.Bold);
             }
 
-            DrawingPrimitives.DrawText(_buffer, x + 9, cardY + 1, subLine, subColor, cardBg, innerW - 9);
+            DrawingPrimitives.DrawText(_buffer, x + 9, cardY + 1, entry.Subline, entry.SublineColor, cardBg, innerW - 9);
 
-            // Subtle divider line between cards
             if (cardY + 2 < listBottom)
             {
                 for (var dx = 2; dx < innerW; dx++)
@@ -831,10 +1144,45 @@ public sealed class TuiApp : IAsyncDisposable
         }
     }
 
+    private int DrawCategoryPill(int x, int y, int maxX, string label, SidebarCategory cat)
+    {
+        var text = $" {label} ";
+        if (x + text.Length >= maxX) return 0;
+
+        var active = _category == cat;
+        DrawingPrimitives.DrawText(
+            _buffer,
+            x,
+            y,
+            text,
+            active ? Theme.TextDark : Theme.TextMuted,
+            active ? Theme.Accent : Theme.BgBase,
+            text.Length,
+            active ? CellStyle.Bold : CellStyle.None);
+
+        RegisterClick(x, y, text.Length, 1, () =>
+        {
+            _category = cat;
+            _contactsScrollOffset = 0;
+            ApplyFilter();
+            return Task.CompletedTask;
+        });
+
+        return text.Length + 1;
+    }
+
     private void RenderChatPane(int x, int y, int width, int height)
     {
-        var peer = _selectedPeerId.HasValue ? _allPeers.FirstOrDefault(p => p.PeerId == _selectedPeerId.Value) : null;
-        if (peer is null)
+        if (!_selectedConversationId.HasValue)
+        {
+            RenderWelcomeDashboard(x, y, width, height);
+            return;
+        }
+
+        var peer = _selectedKind == ConversationKind.Direct ? _allPeers.FirstOrDefault(p => p.PeerId == _selectedConversationId.Value) : null;
+        var group = _selectedKind == ConversationKind.Group ? _allGroups.FirstOrDefault(g => g.GroupId == _selectedConversationId.Value) : null;
+
+        if (peer is null && group is null)
         {
             RenderWelcomeDashboard(x, y, width, height);
             return;
@@ -842,33 +1190,60 @@ public sealed class TuiApp : IAsyncDisposable
 
         // Chat header (3 rows)
         DrawingPrimitives.DrawRoundedBox(_buffer, x, y, width, 3, Theme.BorderIdle, Theme.BgPanel);
-        var (dot, dotColor, statusText) = GetStatusStyle(peer.Status);
-        var avatarBg = RgbColor.FromHex(peer.AvatarColorHex, Theme.Accent);
-        DrawingPrimitives.DrawBadge(_buffer, x + 2, y + 1, UserProfile.GetInitials(peer.DisplayName), Theme.TextDark, avatarBg);
-        DrawingPrimitives.DrawText(_buffer, x + 7, y + 1, peer.DisplayName, Theme.TextPrimary, Theme.BgPanel, 24, CellStyle.Bold);
+        if (group is not null)
+        {
+            var avatarBg = RgbColor.FromHex(group.AvatarColorHex, Theme.Mauve);
+            DrawingPrimitives.DrawBadge(_buffer, x + 2, y + 1, $"#{UserProfile.GetInitials(group.Title)[..1]}", Theme.TextDark, avatarBg);
+            DrawingPrimitives.DrawText(_buffer, x + 7, y + 1, group.Title, Theme.TextPrimary, Theme.BgPanel, 24, CellStyle.Bold);
 
-        var statusSegment = $" {dot} {(string.IsNullOrWhiteSpace(peer.StatusText) ? statusText : $"{statusText} · {peer.StatusText}")}";
-        var nameEnd = x + 7 + Math.Min(24, peer.DisplayName.Length);
-        DrawingPrimitives.DrawText(_buffer, nameEnd, y + 1, statusSegment, dotColor, Theme.BgPanel, Math.Max(0, width - (nameEnd - x) - 24));
+            var memberNames = group.MemberIds
+                .Select(id => group.MemberNames.TryGetValue(id, out var n) ? n : "?")
+                .Take(4);
+            var membersText = $" ({group.MemberIds.Count} уч.: {string.Join(", ", memberNames)})";
+            var nameEnd = x + 7 + Math.Min(24, group.Title.Length);
+            DrawingPrimitives.DrawText(_buffer, nameEnd, y + 1, membersText, Theme.TextMuted, Theme.BgPanel, Math.Max(0, width - (nameEnd - x) - 14));
 
-        var endpointInfo = $"{peer.EndPoint}";
-        DrawingPrimitives.DrawText(_buffer, Math.Max(x + 2, x + width - endpointInfo.Length - 2), y + 1, endpointInfo, Theme.TextMuted, Theme.BgPanel, endpointInfo.Length);
+            const string leaveLabel = " Выйти ";
+            var leaveX = x + width - leaveLabel.Length - 2;
+            DrawingPrimitives.DrawText(_buffer, leaveX, y + 1, leaveLabel, Theme.Busy, Theme.BgSurface, leaveLabel.Length, CellStyle.Bold);
+            var gid = group.GroupId;
+            RegisterClick(leaveX, y + 1, leaveLabel.Length, 1, () => _node.LeaveGroupAsync(gid));
+        }
+        else if (peer is not null)
+        {
+            var (dot, dotColor, statusText) = GetStatusStyle(peer.Status);
+            var avatarBg = RgbColor.FromHex(peer.AvatarColorHex, Theme.Accent);
+            DrawingPrimitives.DrawBadge(_buffer, x + 2, y + 1, UserProfile.GetInitials(peer.DisplayName), Theme.TextDark, avatarBg);
+            DrawingPrimitives.DrawText(_buffer, x + 7, y + 1, peer.DisplayName, Theme.TextPrimary, Theme.BgPanel, 24, CellStyle.Bold);
 
-        // Composer area (4 rows at bottom)
+            var statusSegment = $" {dot} {(string.IsNullOrWhiteSpace(peer.StatusText) ? statusText : $"{statusText} · {peer.StatusText}")}";
+            var nameEnd = x + 7 + Math.Min(24, peer.DisplayName.Length);
+            DrawingPrimitives.DrawText(_buffer, nameEnd, y + 1, statusSegment, dotColor, Theme.BgPanel, Math.Max(0, width - (nameEnd - x) - 24));
+
+            var endpointInfo = $"{peer.EndPoint}";
+            DrawingPrimitives.DrawText(_buffer, Math.Max(x + 2, x + width - endpointInfo.Length - 2), y + 1, endpointInfo, Theme.TextMuted, Theme.BgPanel, endpointInfo.Length);
+        }
+
+        // Composer area
         const int composerHeight = 4;
         var composerY = y + height - composerHeight;
         var typingY = composerY - 1;
         var msgAreaTop = y + 3;
         var msgAreaHeight = Math.Max(3, typingY - msgAreaTop);
 
-        RenderMessagesViewport(x, msgAreaTop, width, msgAreaHeight, peer);
+        RenderMessagesViewport(x, msgAreaTop, width, msgAreaHeight, peer?.DisplayName ?? group?.Title ?? "Chat");
 
-        // Typing indicator strip
+        // Typing strip
         DrawingPrimitives.FillRect(_buffer, x, typingY, width, 1, Theme.BgBase);
-        if (peer.IsTyping)
+        if (group is not null && group.TypingMembers.Count > 0)
         {
-            var typingLabel = $"{SpinnerFrames[_spinnerTick]} {peer.DisplayName} печатает...";
-            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, typingLabel, Theme.Accent, Theme.BgBase, width - 4, CellStyle.Italic);
+            var who = string.Join(", ", group.TypingMembers);
+            var suffix = group.TypingMembers.Count == 1 ? "печатает..." : "печатают...";
+            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, $"{SpinnerFrames[_spinnerTick]} {who} {suffix}", Theme.Accent, Theme.BgBase, width - 4, CellStyle.Italic);
+        }
+        else if (peer is not null && peer.IsTyping)
+        {
+            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, $"{SpinnerFrames[_spinnerTick]} {peer.DisplayName} печатает...", Theme.Accent, Theme.BgBase, width - 4, CellStyle.Italic);
         }
 
         // Composer box
@@ -915,7 +1290,6 @@ public sealed class TuiApp : IAsyncDisposable
             }
         }
 
-        // Clickable Send button inside composer
         if (sendBtnX > x + 6)
         {
             var btnBg = hasDraft ? Theme.Accent : Theme.BgSurface;
@@ -929,7 +1303,7 @@ public sealed class TuiApp : IAsyncDisposable
         }
     }
 
-    private void RenderMessagesViewport(int x, int y, int width, int height, PeerInfo peer)
+    private void RenderMessagesViewport(int x, int y, int width, int height, string title)
     {
         DrawingPrimitives.DrawRoundedBox(_buffer, x, y, width, height, Theme.BorderIdle, Theme.BgBase);
         RegisterMouse(x, y, width, height, action =>
@@ -956,7 +1330,7 @@ public sealed class TuiApp : IAsyncDisposable
 
         if (_activeMessages.Count == 0)
         {
-            var empty = $"Начните личный чат с {peer.DisplayName}";
+            var empty = $"Начните общение в «{title}»";
             var cx = x + Math.Max(2, (width - empty.Length) / 2);
             var cy = y + (height / 2);
             DrawingPrimitives.DrawText(_buffer, cx, cy, empty, Theme.TextMuted, Theme.BgBase, width - 4, CellStyle.Italic);
@@ -966,7 +1340,6 @@ public sealed class TuiApp : IAsyncDisposable
         var contentW = Math.Max(14, width - 4);
         var maxBubbleW = Math.Clamp((int)(contentW * 0.72), 16, 68);
 
-        // Build virtual rendered lines from bottom to top using bubble blocks.
         var renderedLines = new List<Action<int>>();
         DateOnly? lastDate = null;
 
@@ -993,6 +1366,13 @@ public sealed class TuiApp : IAsyncDisposable
             var wrapped = DrawingPrimitives.WrapText(msg.Text, textWrapW);
             var longestLine = wrapped.Max(l => l.Length);
 
+            var showSenderHeader = msg.ConversationKind == ConversationKind.Group && !msg.IsOutgoing;
+            var senderLabel = showSenderHeader ? (msg.SenderName ?? "Peer") : string.Empty;
+            if (showSenderHeader)
+            {
+                longestLine = Math.Max(longestLine, senderLabel.Length);
+            }
+
             var timeStr = localTime.ToString("HH:mm");
             var (receiptStr, receiptColor) = GetDeliveryGlyph(msg);
             var metaStr = msg.IsOutgoing ? $"{timeStr} {receiptStr}" : timeStr;
@@ -1004,7 +1384,6 @@ public sealed class TuiApp : IAsyncDisposable
             var fill = msg.IsOutgoing ? Theme.BgOutgoingBubble : Theme.BgIncomingBubble;
             var border = msg.IsOutgoing ? Theme.BorderOutgoing : Theme.BorderIncoming;
 
-            // Top border
             renderedLines.Add(rowY =>
             {
                 _buffer.SetCell(bubbleX, rowY, '╭', border, Theme.BgBase);
@@ -1012,7 +1391,18 @@ public sealed class TuiApp : IAsyncDisposable
                 _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '╮', border, Theme.BgBase);
             });
 
-            // Text lines
+            if (showSenderHeader)
+            {
+                var senderColor = RgbColor.FromHex(UserProfile.PickAvatarColor(msg.SenderId), Theme.Accent);
+                renderedLines.Add(rowY =>
+                {
+                    _buffer.SetCell(bubbleX, rowY, '│', border, fill);
+                    DrawingPrimitives.FillRect(_buffer, bubbleX + 1, rowY, bubbleW - 2, 1, fill);
+                    DrawingPrimitives.DrawText(_buffer, bubbleX + 2, rowY, senderLabel, senderColor, fill, bubbleW - 4, CellStyle.Bold);
+                    _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '│', border, fill);
+                });
+            }
+
             foreach (var line in wrapped)
             {
                 var captured = line;
@@ -1025,7 +1415,6 @@ public sealed class TuiApp : IAsyncDisposable
                 });
             }
 
-            // Bottom meta + border line
             renderedLines.Add(rowY =>
             {
                 _buffer.SetCell(bubbleX, rowY, '╰', border, Theme.BgBase);
@@ -1055,7 +1444,6 @@ public sealed class TuiApp : IAsyncDisposable
             renderedLines[i](rowY);
         }
 
-        // Scrollbar indicator
         if (maxScroll > 0 && visibleRows >= 3)
         {
             var thumbPos = (int)((1.0 - (double)_chatScrollFromBottom / maxScroll) * (visibleRows - 1));
@@ -1078,7 +1466,7 @@ public sealed class TuiApp : IAsyncDisposable
             "   Peer-to-Peer LAN Messenger   "
         ];
 
-        var centerY = y + Math.Max(2, (height - 10) / 2);
+        var centerY = y + Math.Max(2, (height - 11) / 2);
         for (var i = 0; i < logo.Length; i++)
         {
             var lx = x + Math.Max(2, (width - logo[i].Length) / 2);
@@ -1088,13 +1476,13 @@ public sealed class TuiApp : IAsyncDisposable
         var online = _allPeers.Count(p => p.Status != PeerStatus.Offline);
         string[] tips =
         [
-            $"Узел активен: {_node.LocalAddress}:{_node.ListeningPort}  ·  Пиров в сети: {online}",
+            $"Узел: {_node.LocalAddress}:{_node.ListeningPort}  ·  Онлайн: {online}  ·  Групп: {_allGroups.Count}  ·  LAN-комнат: {_publicRooms.Count}",
             "",
-            "  [Мышь]    Клик по контактам, полям, кнопкам и скролл",
-            "  [↑ / ↓]   Выбрать собеседника слева",
-            "  [Enter]   Открыть личный чат и начать писать",
-            "  [  /  ]   Быстрый поиск контактов",
-            "  [  F2 ]   Сменить имя, статус и статус-сообщение",
+            "  [Мышь]    Клик по чатам, кнопкам, скролл колесом",
+            "  [↑ / ↓]   Выбрать чат или группу слева",
+            "  [Enter]   Открыть чат и начать писать",
+            "  [  F2 ]   Профиль и статус",
+            "  [  F3 ]   Создать группу / войти в LAN-комнату",
             "  [Ctrl+Q]  Выход из мессенджера"
         ];
 
@@ -1102,7 +1490,7 @@ public sealed class TuiApp : IAsyncDisposable
         {
             var ty = centerY + 3 + i;
             if (ty >= y + height - 1) break;
-            var tx = x + Math.Max(3, (width - 52) / 2);
+            var tx = x + Math.Max(3, (width - 56) / 2);
             DrawingPrimitives.DrawText(_buffer, tx, ty, tips[i], i == 0 ? Theme.Teal : Theme.TextSecondary, Theme.BgBase, width - 6);
         }
     }
@@ -1114,7 +1502,7 @@ public sealed class TuiApp : IAsyncDisposable
 
         fx += DrawFooterAction(fx, y, width, "Tab Фокус", () =>
         {
-            if (_selectedPeerId.HasValue)
+            if (_selectedConversationId.HasValue)
             {
                 _focus = _focus == FocusArea.Composer ? FocusArea.Contacts : FocusArea.Composer;
             }
@@ -1138,16 +1526,16 @@ public sealed class TuiApp : IAsyncDisposable
             return Task.CompletedTask;
         });
 
+        fx += DrawFooterAction(fx, y, width, "F3 +Группа", () =>
+        {
+            OpenGroupModal();
+            return Task.CompletedTask;
+        });
+
         fx += DrawFooterAction(fx, y, width, "Ctrl+Q Выход", async () =>
         {
             await _cts.CancelAsync().ConfigureAwait(false);
         });
-
-        const string mouseHint = "  ·  Мышь: клик и колесо";
-        if (fx + mouseHint.Length < width)
-        {
-            DrawingPrimitives.DrawText(_buffer, fx, y, mouseHint, Theme.TextDim, Theme.BgHeader, width - fx);
-        }
     }
 
     private int DrawFooterAction(int x, int y, int screenWidth, string label, Func<Task> onClick)
@@ -1171,13 +1559,14 @@ public sealed class TuiApp : IAsyncDisposable
         DrawingPrimitives.DrawRoundedBox(_buffer, toastX, toastY, toastW, 4, toast.Accent, Theme.BgToast, toast.Title, toast.Accent);
         DrawingPrimitives.DrawText(_buffer, toastX + 2, toastY + 2, toast.Body.Replace('\n', ' '), Theme.TextPrimary, Theme.BgToast, toastW - 4);
 
-        var targetPeerId = toast.TargetPeerId;
+        var targetId = toast.TargetConversationId;
+        var targetKind = toast.TargetKind;
         RegisterClick(toastX, toastY, toastW, 4, async () =>
         {
             _toast = null;
-            if (targetPeerId.HasValue)
+            if (targetId.HasValue)
             {
-                await SelectPeerAsync(targetPeerId.Value, focusComposer: true).ConfigureAwait(false);
+                await SelectConversationAsync(targetId.Value, targetKind, focusComposer: true).ConfigureAwait(false);
             }
         });
     }
@@ -1186,7 +1575,6 @@ public sealed class TuiApp : IAsyncDisposable
     {
         DrawingPrimitives.DimRect(_buffer, 0, 0, screenWidth, screenHeight);
 
-        // Backdrop click closes modal.
         RegisterClick(0, 0, screenWidth, screenHeight, () =>
         {
             _focus = _focusBeforeModal;
@@ -1199,7 +1587,6 @@ public sealed class TuiApp : IAsyncDisposable
         var my = (screenHeight - modalH) / 2;
 
         DrawingPrimitives.DrawRoundedBox(_buffer, mx, my, modalW, modalH, Theme.Accent, Theme.BgPanel, "Профиль и статус (F2)", Theme.Accent);
-        // Absorb clicks inside modal box so they don't hit the backdrop.
         RegisterClick(mx, my, modalW, modalH, () => Task.CompletedTask);
 
         RenderModalField(mx + 2, my + 2, modalW - 4, "Имя (Display Name):", _modalName, _modalFieldIndex == 0);
@@ -1209,7 +1596,6 @@ public sealed class TuiApp : IAsyncDisposable
             return Task.CompletedTask;
         });
 
-        // Status selector
         var statusFocused = _modalFieldIndex == 1;
         DrawingPrimitives.DrawText(_buffer, mx + 2, my + 5, "Статус (клик или ← / →):", statusFocused ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
         var sx = mx + 2;
@@ -1237,7 +1623,6 @@ public sealed class TuiApp : IAsyncDisposable
             return Task.CompletedTask;
         });
 
-        // Clickable Save / Cancel buttons
         const string saveLabel = " Сохранить ";
         const string cancelLabel = " Отмена ";
         var cancelX = mx + modalW - cancelLabel.Length - 2;
@@ -1253,6 +1638,148 @@ public sealed class TuiApp : IAsyncDisposable
 
         DrawingPrimitives.DrawText(_buffer, cancelX, my + 11, cancelLabel, Theme.TextPrimary, Theme.BgSurface, cancelLabel.Length);
         RegisterClick(cancelX, my + 11, cancelLabel.Length, 1, () =>
+        {
+            _focus = _focusBeforeModal;
+            return Task.CompletedTask;
+        });
+    }
+
+    private void RenderGroupModal(int screenWidth, int screenHeight)
+    {
+        DrawingPrimitives.DimRect(_buffer, 0, 0, screenWidth, screenHeight);
+        RegisterClick(0, 0, screenWidth, screenHeight, () =>
+        {
+            _focus = _focusBeforeModal;
+            return Task.CompletedTask;
+        });
+
+        var modalW = Math.Min(64, Math.Max(42, screenWidth - 6));
+        var roomsRows = _publicRooms.Count > 0 ? Math.Min(3, _publicRooms.Count) + 2 : 0;
+        var memberRows = Math.Clamp(_allPeers.Count, 1, 5);
+        var modalH = Math.Min(screenHeight - 2, 13 + roomsRows + memberRows);
+        var mx = (screenWidth - modalW) / 2;
+        var my = (screenHeight - modalH) / 2;
+
+        DrawingPrimitives.DrawRoundedBox(_buffer, mx, my, modalW, modalH, Theme.Mauve, Theme.BgPanel, "Группы и LAN-комнаты (F3)", Theme.Mauve);
+        RegisterClick(mx, my, modalW, modalH, () => Task.CompletedTask);
+
+        var row = my + 2;
+
+        // Public LAN rooms discovered (if any)
+        if (_publicRooms.Count > 0)
+        {
+            DrawingPrimitives.DrawText(_buffer, mx + 2, row, "Открытые LAN-комнаты в сети (клик для входа):", Theme.Teal, Theme.BgPanel, modalW - 4, CellStyle.Bold);
+            row++;
+            foreach (var room in _publicRooms.Take(3))
+            {
+                const string joinBtn = " Войти ";
+                var roomInfo = $"# {room.Title} ({room.MemberIds.Count} уч.)";
+                DrawingPrimitives.FillRect(_buffer, mx + 2, row, modalW - 4, 1, Theme.BgBase);
+                DrawingPrimitives.DrawText(_buffer, mx + 3, row, roomInfo, Theme.TextPrimary, Theme.BgBase, modalW - joinBtn.Length - 7);
+                var jx = mx + modalW - joinBtn.Length - 3;
+                DrawingPrimitives.DrawText(_buffer, jx, row, joinBtn, Theme.TextDark, Theme.Teal, joinBtn.Length, CellStyle.Bold);
+                var capturedRoomId = room.GroupId;
+                RegisterClick(mx + 2, row, modalW - 4, 1, async () =>
+                {
+                    var joined = await _node.JoinPublicRoomAsync(capturedRoomId).ConfigureAwait(false);
+                    _focus = FocusArea.Composer;
+                    if (joined is not null)
+                    {
+                        await SelectConversationAsync(joined.GroupId, ConversationKind.Group, focusComposer: true).ConfigureAwait(false);
+                    }
+                });
+                row++;
+            }
+
+            row++;
+        }
+
+        // Create group section
+        RenderModalField(mx + 2, row, modalW - 4, "Название новой группы:", _groupModalTitle, _groupModalSection == 0);
+        RegisterClick(mx + 2, row, modalW - 4, 2, () =>
+        {
+            _groupModalSection = 0;
+            return Task.CompletedTask;
+        });
+        row += 3;
+
+        // Kind selector
+        DrawingPrimitives.DrawText(_buffer, mx + 2, row, "Тип чата:", _groupModalSection == 1 ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
+        row++;
+        var privText = _groupModalKind == GroupKind.Private ? " ● Приватная группа " : " ○ Приватная группа ";
+        var pubText = _groupModalKind == GroupKind.PublicRoom ? " ● Публичная LAN-комната " : " ○ Публичная LAN-комната ";
+
+        DrawingPrimitives.DrawText(_buffer, mx + 2, row, privText, _groupModalKind == GroupKind.Private ? Theme.Mauve : Theme.TextMuted, _groupModalKind == GroupKind.Private ? Theme.BgSelected : Theme.BgBase, privText.Length);
+        RegisterClick(mx + 2, row, privText.Length, 1, () =>
+        {
+            _groupModalSection = 1;
+            _groupModalKind = GroupKind.Private;
+            return Task.CompletedTask;
+        });
+
+        var pubX = mx + 3 + privText.Length;
+        if (pubX + pubText.Length < mx + modalW - 1)
+        {
+            DrawingPrimitives.DrawText(_buffer, pubX, row, pubText, _groupModalKind == GroupKind.PublicRoom ? Theme.Teal : Theme.TextMuted, _groupModalKind == GroupKind.PublicRoom ? Theme.BgSelected : Theme.BgBase, pubText.Length);
+            RegisterClick(pubX, row, pubText.Length, 1, () =>
+            {
+                _groupModalSection = 1;
+                _groupModalKind = GroupKind.PublicRoom;
+                return Task.CompletedTask;
+            });
+        }
+
+        row += 2;
+
+        // Members checklist
+        DrawingPrimitives.DrawText(_buffer, mx + 2, row, "Участники (Space / клик):", _groupModalSection == 2 ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
+        row++;
+
+        if (_allPeers.Count == 0)
+        {
+            DrawingPrimitives.DrawText(_buffer, mx + 3, row, "Пока нет контактов (можно создать пустую LAN-комнату)", Theme.TextDim, Theme.BgPanel, modalW - 5, CellStyle.Italic);
+            row++;
+        }
+        else
+        {
+            for (var i = 0; i < Math.Min(memberRows, _allPeers.Count); i++)
+            {
+                var peer = _allPeers[i];
+                var checkedBox = _groupModalMembers.Contains(peer.PeerId) ? "[x]" : "[ ]";
+                var isCursor = _groupModalSection == 2 && _groupMemberCursor == i;
+                var rowBg = isCursor ? Theme.BgSelected : Theme.BgBase;
+                DrawingPrimitives.FillRect(_buffer, mx + 2, row, modalW - 4, 1, rowBg);
+                DrawingPrimitives.DrawText(_buffer, mx + 3, row, $"{checkedBox} {peer.DisplayName}", _groupModalMembers.Contains(peer.PeerId) ? Theme.Online : Theme.TextPrimary, rowBg, modalW - 6);
+
+                var capturedPeerId = peer.PeerId;
+                var capturedIndex = i;
+                RegisterClick(mx + 2, row, modalW - 4, 1, () =>
+                {
+                    _groupModalSection = 2;
+                    _groupMemberCursor = capturedIndex;
+                    if (!_groupModalMembers.Remove(capturedPeerId))
+                    {
+                        _groupModalMembers.Add(capturedPeerId);
+                    }
+
+                    return Task.CompletedTask;
+                });
+                row++;
+            }
+        }
+
+        // Action buttons
+        var btnY = my + modalH - 2;
+        const string createLabel = " Создать ";
+        const string cancelLabel = " Отмена ";
+        var cancelX = mx + modalW - cancelLabel.Length - 2;
+        var createX = cancelX - createLabel.Length - 2;
+
+        DrawingPrimitives.DrawText(_buffer, createX, btnY, createLabel, Theme.TextDark, Theme.Mauve, createLabel.Length, CellStyle.Bold);
+        RegisterClick(createX, btnY, createLabel.Length, 1, CreateGroupFromModalAsync);
+
+        DrawingPrimitives.DrawText(_buffer, cancelX, btnY, cancelLabel, Theme.TextPrimary, Theme.BgSurface, cancelLabel.Length);
+        RegisterClick(cancelX, btnY, cancelLabel.Length, 1, () =>
         {
             _focus = _focusBeforeModal;
             return Task.CompletedTask;

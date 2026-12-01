@@ -11,6 +11,7 @@ public sealed class InMemoryMessageStore : IMessageStore
     private readonly ConcurrentDictionary<Guid, List<ChatMessage>> _conversations = new();
     private readonly ConcurrentDictionary<Guid, Guid> _messageToConversation = new();
     private readonly ConcurrentDictionary<Guid, PeerInfo> _knownPeers = new();
+    private readonly ConcurrentDictionary<Guid, GroupConversation> _groups = new();
     private readonly Lock _lock = new();
 
     public Task SaveMessageAsync(ChatMessage message, CancellationToken cancellationToken = default)
@@ -123,5 +124,23 @@ public sealed class InMemoryMessageStore : IMessageStore
     {
         IReadOnlyList<PeerInfo> peers = _knownPeers.Values.ToArray();
         return Task.FromResult(peers);
+    }
+
+    public Task UpsertGroupAsync(GroupConversation group, CancellationToken cancellationToken = default)
+    {
+        _groups[group.GroupId] = group;
+        return Task.CompletedTask;
+    }
+
+    public Task DeleteGroupAsync(Guid groupId, CancellationToken cancellationToken = default)
+    {
+        _groups.TryRemove(groupId, out _);
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<GroupConversation>> GetGroupsAsync(CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<GroupConversation> groups = _groups.Values.ToArray();
+        return Task.FromResult(groups);
     }
 }

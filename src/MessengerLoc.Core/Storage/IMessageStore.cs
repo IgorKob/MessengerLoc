@@ -28,4 +28,10 @@ public interface IMessageStore
     Task UpsertKnownPeerAsync(PeerInfo peer, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<PeerInfo>> GetKnownPeersAsync(CancellationToken cancellationToken = default);
+
+    Task UpsertGroupAsync(GroupConversation group, CancellationToken cancellationToken = default);
+
+    Task DeleteGroupAsync(Guid groupId, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<GroupConversation>> GetGroupsAsync(CancellationToken cancellationToken = default);
 }

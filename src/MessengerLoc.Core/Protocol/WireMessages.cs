@@ -10,6 +10,17 @@ public enum BeaconKind
     Goodbye = 1
 }
 
+public sealed record PublicRoomBeacon
+{
+    public Guid GroupId { get; init; }
+    public string Title { get; init; } = string.Empty;
+    public long Version { get; init; } = 1;
+    public string AvatarColorHex { get; init; } = "#CBA6F7";
+    public int MemberCount { get; init; }
+    public List<Guid> MemberIds { get; init; } = [];
+    public Dictionary<Guid, string> MemberNames { get; init; } = new();
+}
+
 public sealed record PeerBeacon
 {
     public const int CurrentProtocolVersion = 1;
@@ -23,6 +34,7 @@ public sealed record PeerBeacon
     public string StatusText { get; init; } = string.Empty;
     public ClientKind ClientKind { get; init; } = ClientKind.Unknown;
     public string AvatarColorHex { get; init; } = "#89B4FA";
+    public List<PublicRoomBeacon>? PublicRooms { get; init; }
 }
 
 public sealed record HandshakePayload
@@ -65,6 +77,35 @@ public sealed record StatusPayload
     public string DisplayName { get; init; } = string.Empty;
     public PeerStatus Status { get; init; }
     public string StatusText { get; init; } = string.Empty;
+}
+
+public sealed record GroupSyncPayload
+{
+    public Guid GroupId { get; init; }
+    public string Title { get; init; } = string.Empty;
+    public GroupKind Kind { get; init; } = GroupKind.Private;
+    public long Version { get; init; } = 1;
+    public string AvatarColorHex { get; init; } = "#CBA6F7";
+    public List<Guid> MemberIds { get; init; } = [];
+    public Dictionary<Guid, string> MemberNames { get; init; } = new();
+}
+
+public sealed record GroupChatMessagePayload
+{
+    public Guid MessageId { get; init; }
+    public Guid GroupId { get; init; }
+    public Guid SenderId { get; init; }
+    public string SenderName { get; init; } = string.Empty;
+    public string Text { get; init; } = string.Empty;
+    public DateTimeOffset TimestampUtc { get; init; }
+}
+
+public sealed record GroupTypingPayload
+{
+    public Guid GroupId { get; init; }
+    public Guid SenderId { get; init; }
+    public string SenderName { get; init; } = string.Empty;
+    public bool IsTyping { get; init; }
 }
 
 public static class WireJson

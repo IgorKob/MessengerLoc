@@ -31,6 +31,15 @@ public enum ConversationKind
 }
 
 /// <summary>
+/// Visibility and discovery mode of a group conversation.
+/// </summary>
+public enum GroupKind
+{
+    Private = 0,
+    PublicRoom = 1
+}
+
+/// <summary>
 /// Delivery lifecycle state of an outgoing or incoming chat message.
 /// </summary>
 public enum MessageDeliveryState

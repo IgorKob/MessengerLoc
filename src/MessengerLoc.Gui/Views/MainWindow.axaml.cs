@@ -40,10 +40,18 @@ public partial class MainWindow : Window
 
     private void Window_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape && DataContext is MainWindowViewModel vm && vm.IsProfileModalOpen)
+        if (e.Key == Key.Escape && DataContext is MainWindowViewModel vm)
         {
-            vm.CloseProfileModalCommand.Execute(null);
-            e.Handled = true;
+            if (vm.IsGroupModalOpen)
+            {
+                vm.CloseGroupModalCommand.Execute(null);
+                e.Handled = true;
+            }
+            else if (vm.IsProfileModalOpen)
+            {
+                vm.CloseProfileModalCommand.Execute(null);
+                e.Handled = true;
+            }
         }
     }
 
@@ -55,9 +63,25 @@ public partial class MainWindow : Window
         }
     }
 
+    private void GroupBackdrop_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (DataContext is MainWindowViewModel vm && vm.IsGroupModalOpen)
+        {
+            vm.CloseGroupModalCommand.Execute(null);
+        }
+    }
+
     private void ModalCard_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
         e.Handled = true;
+    }
+
+    private void JoinPublicRoomBtn_Click(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: Guid groupId } && DataContext is MainWindowViewModel vm)
+        {
+            vm.JoinPublicRoomCommand.Execute(groupId);
+        }
     }
 
     private void TitleBar_PointerPressed(object? sender, PointerPressedEventArgs e)
