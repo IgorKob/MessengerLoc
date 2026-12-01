@@ -400,8 +400,7 @@
                        TextWrapping="Wrap"
                        MaxHeight="120"
                        Watermark="Напишите сообщение... (Enter — отправить, Shift+Enter — перенос)"
-                       Text="{Binding DraftText}"
-                       KeyDown="ComposerBox_KeyDown" />
+                       Text="{Binding DraftText}" />
               <Button Grid.Column="1"
                       Classes="primaryBtn"
                       VerticalAlignment="Bottom"

@@ -14,6 +14,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
         PropertyChanged += OnWindowPropertyChanged;
+        ComposerBox.AddHandler(InputElement.KeyDownEvent, ComposerBox_KeyDown, RoutingStrategies.Tunnel);
     }
 
     private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
@@ -93,12 +94,16 @@ public partial class MainWindow : Window
 
     private void ComposerBox_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+        if (e.Key is Key.Enter or Key.Return && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
         {
             e.Handled = true;
-            if (DataContext is MainWindowViewModel vm && vm.SendMessageCommand.CanExecute(null))
+            if (DataContext is MainWindowViewModel vm)
             {
-                vm.SendMessageCommand.Execute(null);
+                vm.DraftText = ComposerBox.Text ?? string.Empty;
+                if (vm.SendMessageCommand.CanExecute(null))
+                {
+                    vm.SendMessageCommand.Execute(null);
+                }
             }
         }
     }
