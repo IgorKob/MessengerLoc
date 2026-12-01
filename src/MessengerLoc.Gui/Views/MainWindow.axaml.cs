@@ -1,5 +1,7 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using MessengerLoc.Gui.ViewModels;
 
@@ -11,6 +13,15 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
+        PropertyChanged += OnWindowPropertyChanged;
+    }
+
+    private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == WindowStateProperty)
+        {
+            Padding = WindowState == WindowState.Maximized ? OffScreenMargin : new Thickness(0);
+        }
     }
 
     private void OnDataContextChanged(object? sender, EventArgs e)
@@ -24,6 +35,38 @@ public partial class MainWindow : Window
                     DispatcherPriority.Background);
             };
         }
+    }
+
+    private void TitleBar_PointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        if (e.ClickCount == 2)
+        {
+            ToggleMaximize();
+            return;
+        }
+
+        BeginMoveDrag(e);
+    }
+
+    private void MinimizeBtn_Click(object? sender, RoutedEventArgs e) =>
+        WindowState = WindowState.Minimized;
+
+    private void MaximizeBtn_Click(object? sender, RoutedEventArgs e) =>
+        ToggleMaximize();
+
+    private void CloseBtn_Click(object? sender, RoutedEventArgs e) =>
+        Close();
+
+    private void ToggleMaximize()
+    {
+        WindowState = WindowState == WindowState.Maximized
+            ? WindowState.Normal
+            : WindowState.Maximized;
     }
 
     private void ComposerBox_KeyDown(object? sender, KeyEventArgs e)
