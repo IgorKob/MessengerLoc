@@ -16,12 +16,22 @@ public sealed class TuiApp : IAsyncDisposable
         ProfileModal
     }
 
-    private sealed record ToastMessage(string Title, string Body, RgbColor Accent, DateTimeOffset ExpiresAtUtc);
+    private sealed record ToastMessage(string Title, string Body, RgbColor Accent, DateTimeOffset ExpiresAtUtc, Guid? TargetPeerId = null);
+
+    private readonly record struct Rect(int X, int Y, int Width, int Height)
+    {
+        public bool Contains(int px, int py) =>
+            px >= X && px < X + Width && py >= Y && py < Y + Height;
+    }
+
+    private sealed record HitTarget(Rect Bounds, Func<MouseAction, Task> Handler);
 
     private static readonly char[] SpinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
     private readonly MessengerNode _node;
     private readonly CellBuffer _buffer = new();
+    private readonly InputReader _input = new();
+    private readonly List<HitTarget> _hitTargets = [];
     private readonly Channel<Action> _uiQueue = Channel.CreateUnbounded<Action>();
     private readonly CancellationTokenSource _cts = new();
 
@@ -34,6 +44,7 @@ public sealed class TuiApp : IAsyncDisposable
     private FocusArea _focusBeforeModal = FocusArea.Contacts;
 
     private string _filterText = string.Empty;
+    private int _contactsScrollOffset;
     private readonly StringBuilder _composer = new();
     private int _composerCursor;
     private int _chatScrollFromBottom;
@@ -75,12 +86,23 @@ public sealed class TuiApp : IAsyncDisposable
                 _dirty = true;
             }
 
-            // Read all buffered keystrokes.
-            while (Console.KeyAvailable)
+            // Read all buffered keyboard and mouse events.
+            foreach (var ev in _input.PollEvents())
             {
-                var key = Console.ReadKey(intercept: true);
-                await HandleKeyAsync(key).ConfigureAwait(false);
-                _dirty = true;
+                switch (ev)
+                {
+                    case KeyInputEvent keyEv:
+                        await HandleKeyAsync(keyEv.Key).ConfigureAwait(false);
+                        _dirty = true;
+                        break;
+                    case MouseInputEvent mouseEv:
+                        await HandleMouseAsync(mouseEv).ConfigureAwait(false);
+                        _dirty = true;
+                        break;
+                    case ResizeInputEvent:
+                        _dirty = true;
+                        break;
+                }
             }
 
             var now = DateTimeOffset.UtcNow;
@@ -113,9 +135,8 @@ public sealed class TuiApp : IAsyncDisposable
                 }
             }
 
-            // Detect terminal resize.
-            var w = Math.Max(40, Console.WindowWidth);
-            var h = Math.Max(16, Console.WindowHeight);
+            // Detect terminal resize safely.
+            var (w, h) = GetWindowSizeSafe();
             if (w != _buffer.Width || h != _buffer.Height)
             {
                 _dirty = true;
@@ -142,7 +163,7 @@ public sealed class TuiApp : IAsyncDisposable
 
             if ((prev is null || prev.Status == PeerStatus.Offline) && peer.Status != PeerStatus.Offline)
             {
-                ShowToast("Пир в сети", $"{peer.DisplayName} [{peer.ClientKind}] подключился", Theme.Online);
+                ShowToast("Пир в сети", $"{peer.DisplayName} [{peer.ClientKind}] подключился", Theme.Online, peer.PeerId);
             }
         });
 
@@ -170,7 +191,7 @@ public sealed class TuiApp : IAsyncDisposable
             else if (!msg.IsOutgoing)
             {
                 var sender = _allPeers.FirstOrDefault(p => p.PeerId == msg.SenderId)?.DisplayName ?? msg.SenderName ?? "Peer";
-                ShowToast($"Сообщение от {sender}", msg.Text, Theme.Accent);
+                ShowToast($"Сообщение от {sender}", msg.Text, Theme.Accent, msg.SenderId);
             }
         });
 
@@ -192,9 +213,46 @@ public sealed class TuiApp : IAsyncDisposable
         _node.ProfileChanged += _ => _uiQueue.Writer.TryWrite(() => _dirty = true);
     }
 
-    private void ShowToast(string title, string body, RgbColor accent)
+    private void ShowToast(string title, string body, RgbColor accent, Guid? targetPeerId = null)
     {
-        _toast = new ToastMessage(title, body, accent, DateTimeOffset.UtcNow.AddSeconds(4));
+        _toast = new ToastMessage(title, body, accent, DateTimeOffset.UtcNow.AddSeconds(4), targetPeerId);
+    }
+
+    private async Task HandleMouseAsync(MouseInputEvent mouse)
+    {
+        for (var i = _hitTargets.Count - 1; i >= 0; i--)
+        {
+            var target = _hitTargets[i];
+            if (target.Bounds.Contains(mouse.X, mouse.Y))
+            {
+                await target.Handler(mouse.Action).ConfigureAwait(false);
+                return;
+            }
+        }
+    }
+
+    private void RegisterClick(int x, int y, int width, int height, Func<Task> onLeftClick)
+    {
+        _hitTargets.Add(new HitTarget(
+            new Rect(x, y, width, height),
+            action => action == MouseAction.LeftClick ? onLeftClick() : Task.CompletedTask));
+    }
+
+    private void RegisterMouse(int x, int y, int width, int height, Func<MouseAction, Task> handler)
+    {
+        _hitTargets.Add(new HitTarget(new Rect(x, y, width, height), handler));
+    }
+
+    private static (int Width, int Height) GetWindowSizeSafe()
+    {
+        try
+        {
+            return (Math.Max(40, Console.WindowWidth), Math.Max(16, Console.WindowHeight));
+        }
+        catch
+        {
+            return (120, 35);
+        }
     }
 
     private void ApplyFilter()
@@ -396,21 +454,7 @@ public sealed class TuiApp : IAsyncDisposable
 
         if (key.Key == ConsoleKey.Enter)
         {
-            var text = _composer.ToString().Trim();
-            if (text.Length > 0 && _selectedPeerId.HasValue)
-            {
-                _composer.Clear();
-                _composerCursor = 0;
-                if (_sentTypingState)
-                {
-                    _sentTypingState = false;
-                    await _node.SendTypingAsync(_selectedPeerId.Value, false).ConfigureAwait(false);
-                }
-
-                await _node.SendMessageAsync(_selectedPeerId.Value, text).ConfigureAwait(false);
-                _chatScrollFromBottom = 0;
-            }
-
+            await SendCurrentComposerAsync().ConfigureAwait(false);
             return;
         }
 
@@ -453,6 +497,26 @@ public sealed class TuiApp : IAsyncDisposable
             _composerCursor++;
             NotifyTyping();
         }
+    }
+
+    private async Task SendCurrentComposerAsync()
+    {
+        var text = _composer.ToString().Trim();
+        if (text.Length == 0 || !_selectedPeerId.HasValue)
+        {
+            return;
+        }
+
+        _composer.Clear();
+        _composerCursor = 0;
+        if (_sentTypingState)
+        {
+            _sentTypingState = false;
+            await _node.SendTypingAsync(_selectedPeerId.Value, false).ConfigureAwait(false);
+        }
+
+        await _node.SendMessageAsync(_selectedPeerId.Value, text).ConfigureAwait(false);
+        _chatScrollFromBottom = 0;
     }
 
     private void NotifyTyping()
@@ -538,6 +602,7 @@ public sealed class TuiApp : IAsyncDisposable
 
     private void RenderFrame(int width, int height)
     {
+        _hitTargets.Clear();
         _buffer.EnsureSize(width, height);
         _buffer.Clear(Theme.TextPrimary, Theme.BgBase);
 
@@ -585,10 +650,18 @@ public sealed class TuiApp : IAsyncDisposable
         var rightInfo = $"{statusIcon} {profile.DisplayName} ({statusName})  ·  {_node.LocalAddress}:{_node.ListeningPort}  ·  Online: {onlineCount}";
 
         var startX = Math.Max(28, width - rightInfo.Length - 2);
+        var profileLabel = $"{profile.DisplayName} ({statusName})";
         DrawingPrimitives.DrawText(_buffer, startX, 1, statusIcon.ToString(), statusColor, Theme.BgHeader, 1, CellStyle.Bold);
-        DrawingPrimitives.DrawText(_buffer, startX + 2, 1, $"{profile.DisplayName} ({statusName})", Theme.TextPrimary, Theme.BgHeader, width - startX - 4, CellStyle.Bold);
+        DrawingPrimitives.DrawText(_buffer, startX + 2, 1, profileLabel, Theme.TextPrimary, Theme.BgHeader, width - startX - 4, CellStyle.Bold);
 
-        var suffixOffset = startX + 2 + $"{profile.DisplayName} ({statusName})".Length;
+        // Make self profile clickable to open the F2 status/profile modal
+        RegisterClick(startX, 0, Math.Min(width - startX, profileLabel.Length + 3), 3, () =>
+        {
+            OpenProfileModal();
+            return Task.CompletedTask;
+        });
+
+        var suffixOffset = startX + 2 + profileLabel.Length;
         if (suffixOffset + 4 < width)
         {
             var netPart = $"  ·  {_node.LocalAddress}:{_node.ListeningPort}  ·  Online: {onlineCount}";
@@ -606,6 +679,11 @@ public sealed class TuiApp : IAsyncDisposable
         var innerW = Math.Max(4, width - 2);
         var filterBorder = _focus == FocusArea.Filter ? Theme.BorderFocus : Theme.BorderIdle;
         DrawingPrimitives.DrawRoundedBox(_buffer, x + 1, y + 1, innerW, 3, filterBorder, Theme.BgBase);
+        RegisterClick(x + 1, y + 1, innerW, 3, () =>
+        {
+            _focus = FocusArea.Filter;
+            return Task.CompletedTask;
+        });
 
         var filterPlaceholder = _filterText.Length == 0 && _focus != FocusArea.Filter;
         var filterDisplay = filterPlaceholder ? "/ Поиск контактов..." : $"/ {_filterText}";
@@ -629,6 +707,21 @@ public sealed class TuiApp : IAsyncDisposable
         const int cardHeight = 3;
         var maxCards = Math.Max(1, availableRows / cardHeight);
 
+        RegisterMouse(x, listTop, width, Math.Max(1, availableRows), action =>
+        {
+            var maxScroll = Math.Max(0, _filteredPeers.Count - maxCards);
+            if (action == MouseAction.WheelUp)
+            {
+                _contactsScrollOffset = Math.Max(0, _contactsScrollOffset - 1);
+            }
+            else if (action == MouseAction.WheelDown)
+            {
+                _contactsScrollOffset = Math.Min(maxScroll, _contactsScrollOffset + 1);
+            }
+
+            return Task.CompletedTask;
+        });
+
         if (_filteredPeers.Count == 0)
         {
             var msg = _allPeers.Count == 0 ? "Поиск пиров в LAN..." : "Никого не найдено";
@@ -636,10 +729,24 @@ public sealed class TuiApp : IAsyncDisposable
             return;
         }
 
+        var maxScrollOffset = Math.Max(0, _filteredPeers.Count - maxCards);
+        _contactsScrollOffset = Math.Clamp(_contactsScrollOffset, 0, maxScrollOffset);
         var selectedIdx = _selectedPeerId.HasValue
             ? _filteredPeers.FindIndex(p => p.PeerId == _selectedPeerId.Value)
             : -1;
-        var scrollOffset = selectedIdx >= maxCards ? selectedIdx - maxCards + 1 : 0;
+        if (selectedIdx >= 0 && _focus == FocusArea.Contacts)
+        {
+            if (selectedIdx < _contactsScrollOffset)
+            {
+                _contactsScrollOffset = selectedIdx;
+            }
+            else if (selectedIdx >= _contactsScrollOffset + maxCards)
+            {
+                _contactsScrollOffset = selectedIdx - maxCards + 1;
+            }
+        }
+
+        var scrollOffset = _contactsScrollOffset;
 
         for (var i = 0; i < maxCards && i + scrollOffset < _filteredPeers.Count; i++)
         {
@@ -649,6 +756,9 @@ public sealed class TuiApp : IAsyncDisposable
             var cardBg = isSelected ? Theme.BgSelected : Theme.BgPanel;
 
             DrawingPrimitives.FillRect(_buffer, x + 1, cardY, innerW, 2, cardBg);
+
+            var capturedPeerId = peer.PeerId;
+            RegisterClick(x + 1, cardY, innerW, 2, () => SelectPeerAsync(capturedPeerId, focusComposer: true));
 
             if (isSelected)
             {
@@ -772,14 +882,24 @@ public sealed class TuiApp : IAsyncDisposable
             composerHeight,
             composerBorder,
             Theme.BgPanel,
-            composerFocused ? "Message (Enter to send)" : "Message [Tab to focus]",
+            composerFocused ? "Message (Enter to send)" : "Message [Click or Tab to focus]",
             composerFocused ? Theme.Accent : Theme.TextMuted);
 
-        var innerW = Math.Max(4, width - 4);
+        RegisterClick(x, composerY, width, composerHeight, () =>
+        {
+            _focus = FocusArea.Composer;
+            return Task.CompletedTask;
+        });
+
+        const string sendBtnLabel = "Send ▸";
+        var sendBtnW = sendBtnLabel.Length + 2;
+        var sendBtnX = x + width - sendBtnW - 2;
+        var hasDraft = _composer.Length > 0;
+        var innerW = Math.Max(4, width - 6 - sendBtnW);
         var rawText = _composer.ToString().Replace('\n', ' ');
         if (rawText.Length == 0 && !composerFocused)
         {
-            DrawingPrimitives.DrawText(_buffer, x + 2, composerY + 1, "Нажмите Tab или Enter на контакте, чтобы написать...", Theme.TextDim, Theme.BgPanel, innerW, CellStyle.Italic);
+            DrawingPrimitives.DrawText(_buffer, x + 2, composerY + 1, "Кликните сюда или нажмите Tab, чтобы написать...", Theme.TextDim, Theme.BgPanel, innerW, CellStyle.Italic);
         }
         else
         {
@@ -794,11 +914,45 @@ public sealed class TuiApp : IAsyncDisposable
                 _buffer.SetCell(cursorX, composerY + 1, under, Theme.TextDark, Theme.Accent, CellStyle.Bold);
             }
         }
+
+        // Clickable Send button inside composer
+        if (sendBtnX > x + 6)
+        {
+            var btnBg = hasDraft ? Theme.Accent : Theme.BgSurface;
+            var btnFg = hasDraft ? Theme.TextDark : Theme.TextMuted;
+            DrawingPrimitives.DrawBadge(_buffer, sendBtnX, composerY + 1, sendBtnLabel, btnFg, btnBg);
+            RegisterClick(sendBtnX, composerY + 1, sendBtnW, 1, async () =>
+            {
+                _focus = FocusArea.Composer;
+                await SendCurrentComposerAsync().ConfigureAwait(false);
+            });
+        }
     }
 
     private void RenderMessagesViewport(int x, int y, int width, int height, PeerInfo peer)
     {
         DrawingPrimitives.DrawRoundedBox(_buffer, x, y, width, height, Theme.BorderIdle, Theme.BgBase);
+        RegisterMouse(x, y, width, height, action =>
+        {
+            switch (action)
+            {
+                case MouseAction.WheelUp:
+                    _chatScrollFromBottom += 3;
+                    break;
+                case MouseAction.WheelDown:
+                    _chatScrollFromBottom = Math.Max(0, _chatScrollFromBottom - 3);
+                    break;
+                case MouseAction.LeftClick:
+                    if (_focus == FocusArea.Filter)
+                    {
+                        _focus = FocusArea.Contacts;
+                    }
+
+                    break;
+            }
+
+            return Task.CompletedTask;
+        });
 
         if (_activeMessages.Count == 0)
         {
@@ -936,6 +1090,7 @@ public sealed class TuiApp : IAsyncDisposable
         [
             $"Узел активен: {_node.LocalAddress}:{_node.ListeningPort}  ·  Пиров в сети: {online}",
             "",
+            "  [Мышь]    Клик по контактам, полям, кнопкам и скролл",
             "  [↑ / ↓]   Выбрать собеседника слева",
             "  [Enter]   Открыть личный чат и начать писать",
             "  [  /  ]   Быстрый поиск контактов",
@@ -955,8 +1110,57 @@ public sealed class TuiApp : IAsyncDisposable
     private void RenderFooter(int width, int y)
     {
         DrawingPrimitives.FillRect(_buffer, 0, y, width, 1, Theme.BgHeader);
-        const string hints = " Tab Фокус  ·  ↑↓ Выбор  ·  / Поиск  ·  PgUp/Dn Скролл  ·  F2 Профиль/Статус  ·  Ctrl+Q Выход";
-        DrawingPrimitives.DrawText(_buffer, 1, y, hints, Theme.TextMuted, Theme.BgHeader, width - 2);
+        var fx = 1;
+
+        fx += DrawFooterAction(fx, y, width, "Tab Фокус", () =>
+        {
+            if (_selectedPeerId.HasValue)
+            {
+                _focus = _focus == FocusArea.Composer ? FocusArea.Contacts : FocusArea.Composer;
+            }
+            else
+            {
+                _focus = FocusArea.Contacts;
+            }
+
+            return Task.CompletedTask;
+        });
+
+        fx += DrawFooterAction(fx, y, width, "/ Поиск", () =>
+        {
+            _focus = FocusArea.Filter;
+            return Task.CompletedTask;
+        });
+
+        fx += DrawFooterAction(fx, y, width, "F2 Профиль", () =>
+        {
+            OpenProfileModal();
+            return Task.CompletedTask;
+        });
+
+        fx += DrawFooterAction(fx, y, width, "Ctrl+Q Выход", async () =>
+        {
+            await _cts.CancelAsync().ConfigureAwait(false);
+        });
+
+        const string mouseHint = "  ·  Мышь: клик и колесо";
+        if (fx + mouseHint.Length < width)
+        {
+            DrawingPrimitives.DrawText(_buffer, fx, y, mouseHint, Theme.TextDim, Theme.BgHeader, width - fx);
+        }
+    }
+
+    private int DrawFooterAction(int x, int y, int screenWidth, string label, Func<Task> onClick)
+    {
+        var text = $" {label} ";
+        if (x + text.Length >= screenWidth)
+        {
+            return 0;
+        }
+
+        DrawingPrimitives.DrawText(_buffer, x, y, text, Theme.TextSecondary, Theme.BgSurface, text.Length);
+        RegisterClick(x, y, text.Length, 1, onClick);
+        return text.Length + 1;
     }
 
     private void RenderToast(int screenWidth, ToastMessage toast)
@@ -966,24 +1170,48 @@ public sealed class TuiApp : IAsyncDisposable
         const int toastY = 3;
         DrawingPrimitives.DrawRoundedBox(_buffer, toastX, toastY, toastW, 4, toast.Accent, Theme.BgToast, toast.Title, toast.Accent);
         DrawingPrimitives.DrawText(_buffer, toastX + 2, toastY + 2, toast.Body.Replace('\n', ' '), Theme.TextPrimary, Theme.BgToast, toastW - 4);
+
+        var targetPeerId = toast.TargetPeerId;
+        RegisterClick(toastX, toastY, toastW, 4, async () =>
+        {
+            _toast = null;
+            if (targetPeerId.HasValue)
+            {
+                await SelectPeerAsync(targetPeerId.Value, focusComposer: true).ConfigureAwait(false);
+            }
+        });
     }
 
     private void RenderProfileModal(int screenWidth, int screenHeight)
     {
         DrawingPrimitives.DimRect(_buffer, 0, 0, screenWidth, screenHeight);
 
+        // Backdrop click closes modal.
+        RegisterClick(0, 0, screenWidth, screenHeight, () =>
+        {
+            _focus = _focusBeforeModal;
+            return Task.CompletedTask;
+        });
+
         var modalW = Math.Min(54, Math.Max(34, screenWidth - 6));
-        const int modalH = 13;
+        const int modalH = 14;
         var mx = (screenWidth - modalW) / 2;
         var my = (screenHeight - modalH) / 2;
 
         DrawingPrimitives.DrawRoundedBox(_buffer, mx, my, modalW, modalH, Theme.Accent, Theme.BgPanel, "Профиль и статус (F2)", Theme.Accent);
+        // Absorb clicks inside modal box so they don't hit the backdrop.
+        RegisterClick(mx, my, modalW, modalH, () => Task.CompletedTask);
 
         RenderModalField(mx + 2, my + 2, modalW - 4, "Имя (Display Name):", _modalName, _modalFieldIndex == 0);
+        RegisterClick(mx + 2, my + 2, modalW - 4, 2, () =>
+        {
+            _modalFieldIndex = 0;
+            return Task.CompletedTask;
+        });
 
         // Status selector
         var statusFocused = _modalFieldIndex == 1;
-        DrawingPrimitives.DrawText(_buffer, mx + 2, my + 5, "Статус (← / →):", statusFocused ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
+        DrawingPrimitives.DrawText(_buffer, mx + 2, my + 5, "Статус (клик или ← / →):", statusFocused ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
         var sx = mx + 2;
         foreach (var st in new[] { PeerStatus.Online, PeerStatus.Away, PeerStatus.Busy })
         {
@@ -992,12 +1220,43 @@ public sealed class TuiApp : IAsyncDisposable
             var bg = selected ? Theme.BgSelected : Theme.BgBase;
             var chip = $" {icon} {label} ";
             DrawingPrimitives.DrawText(_buffer, sx, my + 6, chip, selected ? col : Theme.TextMuted, bg, chip.Length, selected ? CellStyle.Bold : CellStyle.None);
+            var capturedStatus = st;
+            RegisterClick(sx, my + 6, chip.Length, 1, () =>
+            {
+                _modalFieldIndex = 1;
+                _modalStatus = capturedStatus;
+                return Task.CompletedTask;
+            });
             sx += chip.Length + 1;
         }
 
         RenderModalField(mx + 2, my + 8, modalW - 4, "Статус-текст:", _modalStatusText, _modalFieldIndex == 2);
+        RegisterClick(mx + 2, my + 8, modalW - 4, 2, () =>
+        {
+            _modalFieldIndex = 2;
+            return Task.CompletedTask;
+        });
 
-        DrawingPrimitives.DrawText(_buffer, mx + 2, my + 11, "[Tab/↑↓] Поле   [Enter] Сохранить   [Esc] Отмена", Theme.TextMuted, Theme.BgPanel, modalW - 4);
+        // Clickable Save / Cancel buttons
+        const string saveLabel = " Сохранить ";
+        const string cancelLabel = " Отмена ";
+        var cancelX = mx + modalW - cancelLabel.Length - 2;
+        var saveX = cancelX - saveLabel.Length - 2;
+
+        DrawingPrimitives.DrawText(_buffer, saveX, my + 11, saveLabel, Theme.TextDark, Theme.Online, saveLabel.Length, CellStyle.Bold);
+        RegisterClick(saveX, my + 11, saveLabel.Length, 1, async () =>
+        {
+            await _node.UpdateProfileAsync(_modalName, _modalStatus, _modalStatusText).ConfigureAwait(false);
+            _focus = _focusBeforeModal;
+            ShowToast("Профиль обновлён", $"{_modalName} · {_modalStatus}", Theme.Online);
+        });
+
+        DrawingPrimitives.DrawText(_buffer, cancelX, my + 11, cancelLabel, Theme.TextPrimary, Theme.BgSurface, cancelLabel.Length);
+        RegisterClick(cancelX, my + 11, cancelLabel.Length, 1, () =>
+        {
+            _focus = _focusBeforeModal;
+            return Task.CompletedTask;
+        });
     }
 
     private void RenderModalField(int x, int y, int width, string label, string value, bool focused)
