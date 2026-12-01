@@ -46,7 +46,7 @@ public sealed class MessengerNode : IAsyncDisposable
         _options = options;
         _clientKind = clientKind;
         _profileStore = profileStore ?? new JsonProfileStore();
-        _messageStore = messageStore ?? new InMemoryMessageStore();
+        _messageStore = messageStore ?? SqliteMessageStore.ForProfileSlot(options.ProfileSlot);
     }
 
     public async Task StartAsync(bool enableUdpDiscovery = true, CancellationToken cancellationToken = default)
@@ -249,6 +249,7 @@ public sealed class MessengerNode : IAsyncDisposable
     /// </summary>
     public PeerInfo RegisterDirectPeer(PeerInfo peer)
     {
+        _registry.TryGet(peer.PeerId, out var prev);
         var updated = _registry.UpsertFromBeacon(
             new PeerBeacon
             {
@@ -263,6 +264,7 @@ public sealed class MessengerNode : IAsyncDisposable
             peer.EndPoint.Address,
             DateTimeOffset.UtcNow);
 
+        PersistPeerIfChanged(prev, updated);
         PeerUpdated?.Invoke(updated);
         return updated;
     }
@@ -311,7 +313,7 @@ public sealed class MessengerNode : IAsyncDisposable
 
         var existed = _registry.TryGet(beacon.PeerId, out var prev);
         var updated = _registry.UpsertFromBeacon(beacon, sourceIp, DateTimeOffset.UtcNow);
-        _ = _messageStore.UpsertKnownPeerAsync(updated);
+        PersistPeerIfChanged(prev, updated);
         PeerUpdated?.Invoke(updated);
 
         if (!existed || prev?.Status == PeerStatus.Offline)
@@ -327,9 +329,24 @@ public sealed class MessengerNode : IAsyncDisposable
             return;
         }
 
+        _registry.TryGet(handshake.PeerId, out var prev);
         var updated = _registry.UpsertFromHandshake(handshake, sourceIp, DateTimeOffset.UtcNow);
-        _ = _messageStore.UpsertKnownPeerAsync(updated);
+        PersistPeerIfChanged(prev, updated);
         PeerUpdated?.Invoke(updated);
+    }
+
+    private void PersistPeerIfChanged(PeerInfo? prev, PeerInfo updated)
+    {
+        if (prev is null ||
+            prev.Status == PeerStatus.Offline ||
+            prev.DisplayName != updated.DisplayName ||
+            !Equals(prev.EndPoint, updated.EndPoint) ||
+            prev.StatusText != updated.StatusText ||
+            prev.ClientKind != updated.ClientKind ||
+            prev.AvatarColorHex != updated.AvatarColorHex)
+        {
+            _ = _messageStore.UpsertKnownPeerAsync(updated);
+        }
     }
 
     private async Task HandleIncomingFrameAsync(Guid remotePeerId, WireFrame frame)
@@ -431,6 +448,7 @@ public sealed class MessengerNode : IAsyncDisposable
                 var updatedPeer = _registry.UpdateStatus(remotePeerId, dto, DateTimeOffset.UtcNow);
                 if (updatedPeer is not null)
                 {
+                    _ = _messageStore.UpsertKnownPeerAsync(updatedPeer);
                     PeerUpdated?.Invoke(updatedPeer);
                 }
 
@@ -507,6 +525,15 @@ public sealed class MessengerNode : IAsyncDisposable
         if (_watchdogTask is not null)
         {
             await Task.WhenAny(_watchdogTask, Task.Delay(400)).ConfigureAwait(false);
+        }
+
+        if (_messageStore is IAsyncDisposable asyncStore)
+        {
+            await asyncStore.DisposeAsync().ConfigureAwait(false);
+        }
+        else if (_messageStore is IDisposable syncStore)
+        {
+            syncStore.Dispose();
         }
 
         _cts.Dispose();
