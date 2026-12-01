@@ -1,0 +1,80 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <Style Selector="Button.railBtn">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="#94A3B8" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Width" Value="44" />
+    <Setter Property="Height" Value="44" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.railBtn:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#252B3B" />
+    <Setter Property="Foreground" Value="#F1F5F9" />
+  </Style>
+  <Style Selector="Button.railBtn.active">
+    <Setter Property="Background" Value="#263B59" />
+    <Setter Property="Foreground" Value="#60A5FA" />
+  </Style>
+
+  <Style Selector="Button.primaryBtn">
+    <Setter Property="Background" Value="#3B82F6" />
+    <Setter Property="Foreground" Value="#FFFFFF" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Padding" Value="16,10" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.primaryBtn:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#2563EB" />
+  </Style>
+
+  <Style Selector="Button.ghostBtn">
+    <Setter Property="Background" Value="#1E2433" />
+    <Setter Property="Foreground" Value="#CBD5E1" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Padding" Value="14,8" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.ghostBtn:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#2A3246" />
+  </Style>
+
+  <Style Selector="TextBox.modernInput">
+    <Setter Property="Background" Value="#151924" />
+    <Setter Property="Foreground" Value="#E2E8F0" />
+    <Setter Property="BorderBrush" Value="#283044" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Padding" Value="12,9" />
+    <Setter Property="CaretBrush" Value="#60A5FA" />
+  </Style>
+  <Style Selector="TextBox.modernInput:focus /template/ Border#PART_BorderElement">
+    <Setter Property="BorderBrush" Value="#60A5FA" />
+    <Setter Property="Background" Value="#171C28" />
+  </Style>
+
+  <Style Selector="ListBox.peerList">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="6,4" />
+  </Style>
+  <Style Selector="ListBox.peerList ListBoxItem">
+    <Setter Property="Padding" Value="10,9" />
+    <Setter Property="Margin" Value="0,2" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="ListBox.peerList ListBoxItem:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#1E2433" />
+  </Style>
+  <Style Selector="ListBox.peerList ListBoxItem:selected /template/ ContentPresenter">
+    <Setter Property="Background" Value="#232D42" />
+  </Style>
+
+</Styles>
