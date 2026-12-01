@@ -111,4 +111,35 @@
     <Setter Property="Foreground" Value="#FFFFFF" />
   </Style>
 
+  <Style Selector="Button.pillBtn">
+    <Setter Property="Background" Value="#151924" />
+    <Setter Property="Foreground" Value="#94A3B8" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="10,5" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.pillBtn:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#1E2433" />
+    <Setter Property="Foreground" Value="#E2E8F0" />
+  </Style>
+  <Style Selector="Button.pillBtn.active">
+    <Setter Property="Background" Value="#2563EB" />
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+
+  <Style Selector="Button.dangerGhostBtn">
+    <Setter Property="Background" Value="#251A22" />
+    <Setter Property="Foreground" Value="#F87171" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Padding" Value="10,5" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.dangerGhostBtn:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="#3B1D2A" />
+  </Style>
+
 </Styles>

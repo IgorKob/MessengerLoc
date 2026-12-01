@@ -53,7 +53,7 @@
       </Grid>
     </Border>
 
-    <Grid Grid.Row="1" ColumnDefinitions="68,300,*">
+    <Grid Grid.Row="1" ColumnDefinitions="68,310,*">
 
     <!-- 1. Left App Rail -->
     <Border Grid.Column="0" Background="#11141D" BorderBrush="#1F2535" BorderThickness="0,0,1,0">
@@ -92,7 +92,7 @@
                   Classes.active="{Binding IsChatsTab}"
                   Command="{Binding SwitchTabCommand}"
                   CommandParameter="0"
-                  ToolTip.Tip="Чаты">
+                  ToolTip.Tip="Чаты и группы">
             <Grid>
               <TextBlock Text="💬" FontSize="19" HorizontalAlignment="Center" VerticalAlignment="Center" />
               <Border IsVisible="{Binding TotalUnreadCount, Converter={x:Static conv:MessengerConverters.ZeroToFalse}}"
@@ -103,6 +103,23 @@
                       VerticalAlignment="Top"
                       Margin="0,-4,-6,0">
                 <TextBlock Text="{Binding TotalUnreadCount}" FontSize="10" FontWeight="Bold" Foreground="White" />
+              </Border>
+            </Grid>
+          </Button>
+
+          <Button Classes="railBtn"
+                  Command="{Binding OpenGroupModalCommand}"
+                  ToolTip.Tip="Создать группу или войти в LAN-комнату">
+            <Grid>
+              <TextBlock Text="👥" FontSize="19" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <Border IsVisible="{Binding AvailableRoomsCount, Converter={x:Static conv:MessengerConverters.ZeroToFalse}}"
+                      Background="#F59E0B"
+                      CornerRadius="8"
+                      Padding="4,1"
+                      HorizontalAlignment="Right"
+                      VerticalAlignment="Top"
+                      Margin="0,-4,-6,0">
+                <TextBlock Text="{Binding AvailableRoomsCount}" FontSize="10" FontWeight="Bold" Foreground="#0F1219" />
               </Border>
             </Grid>
           </Button>
@@ -128,17 +145,25 @@
       </Grid>
     </Border>
 
-    <!-- 2. Contacts Sidebar -->
+    <!-- 2. Conversations Sidebar -->
     <Border Grid.Column="1" Background="#161A25" BorderBrush="#1F2535" BorderThickness="0,0,1,0">
-      <Grid RowDefinitions="Auto,Auto,*">
+      <Grid RowDefinitions="Auto,Auto,Auto,*">
 
         <!-- Sidebar Header -->
-        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="16,16,12,10">
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="16,16,12,10">
           <StackPanel Grid.Column="0" Spacing="2">
             <TextBlock Text="MessengerLoc" FontSize="18" FontWeight="Bold" Foreground="#F8FAFC" />
             <TextBlock Text="{Binding LocalEndpointText}" FontSize="11" Foreground="#64748B" />
           </StackPanel>
           <Button Grid.Column="1"
+                  Classes="ghostBtn"
+                  Padding="10,6"
+                  Margin="0,0,6,0"
+                  Command="{Binding OpenGroupModalCommand}"
+                  ToolTip.Tip="Создать группу / LAN-комнаты">
+            <TextBlock Text="+ Группа" FontSize="12" FontWeight="SemiBold" Foreground="#93C5FD" />
+          </Button>
+          <Button Grid.Column="2"
                   Classes="ghostBtn"
                   Padding="9,6"
                   Command="{Binding OpenProfileModalCommand}"
@@ -150,23 +175,30 @@
         <!-- Search Input -->
         <TextBox Grid.Row="1"
                  Classes="modernInput"
-                 Margin="14,0,14,10"
-                 Watermark="Поиск контактов..."
+                 Margin="14,0,14,8"
+                 Watermark="Поиск чатов и групп..."
                  Text="{Binding SearchQuery}" />
 
-        <!-- Peer List -->
-        <ListBox Grid.Row="2"
+        <!-- Category Filter Pills -->
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="6" Margin="14,0,14,8">
+          <Button Classes="pillBtn" Classes.active="{Binding IsAllCategory}" Command="{Binding SetCategoryCommand}" CommandParameter="0" Content="Все" />
+          <Button Classes="pillBtn" Classes.active="{Binding IsDirectCategory}" Command="{Binding SetCategoryCommand}" CommandParameter="1" Content="Личные" />
+          <Button Classes="pillBtn" Classes.active="{Binding IsGroupsCategory}" Command="{Binding SetCategoryCommand}" CommandParameter="2" Content="Группы" />
+        </StackPanel>
+
+        <!-- Conversations List -->
+        <ListBox Grid.Row="3"
                  Classes="peerList"
-                 ItemsSource="{Binding FilteredPeers}"
-                 SelectedItem="{Binding SelectedPeer}">
+                 ItemsSource="{Binding FilteredConversations}"
+                 SelectedItem="{Binding SelectedConversation}">
           <ListBox.ItemTemplate>
-            <DataTemplate x:DataType="vm:PeerItemViewModel">
+            <DataTemplate x:DataType="vm:ConversationItemViewModel">
               <Grid ColumnDefinitions="Auto,*">
                 <!-- Avatar -->
                 <Grid Grid.Column="0" Width="42" Height="42" Margin="0,0,11,0">
                   <Border CornerRadius="21"
                           Background="{Binding AvatarColorHex, Converter={x:Static conv:MessengerConverters.HexToBrush}}">
-                    <TextBlock Text="{Binding DisplayName, Converter={x:Static conv:MessengerConverters.Initials}}"
+                    <TextBlock Text="{Binding AvatarText}"
                                Foreground="#0F1219"
                                FontWeight="Bold"
                                FontSize="14"
@@ -174,6 +206,7 @@
                                VerticalAlignment="Center" />
                   </Border>
                   <Ellipse Width="12" Height="12"
+                           IsVisible="{Binding ShowStatusDot}"
                            Fill="{Binding Status, Converter={x:Static conv:MessengerConverters.StatusToBrush}}"
                            Stroke="#161A25"
                            StrokeThickness="2"
@@ -181,11 +214,11 @@
                            VerticalAlignment="Bottom" />
                 </Grid>
 
-                <!-- Peer Info -->
+                <!-- Info -->
                 <Grid Grid.Column="1" RowDefinitions="Auto,Auto" VerticalAlignment="Center">
                   <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,3">
                     <TextBlock Grid.Column="0"
-                               Text="{Binding DisplayName}"
+                               Text="{Binding Title}"
                                FontWeight="SemiBold"
                                FontSize="14"
                                Foreground="#F1F5F9"
@@ -197,7 +230,7 @@
                             Padding="5,1"
                             Margin="0,0,6,0"
                             VerticalAlignment="Center">
-                      <TextBlock Text="{Binding ClientKind, Converter={x:Static conv:MessengerConverters.ClientKindToTag}}"
+                      <TextBlock Text="{Binding TagText}"
                                  FontSize="10"
                                  FontWeight="SemiBold"
                                  Foreground="#93C5FD" />
@@ -246,13 +279,13 @@
       <Grid IsVisible="{Binding IsChatsTab}">
 
         <!-- Empty / Welcome State -->
-        <Grid IsVisible="{Binding !HasSelectedPeer}" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <Grid IsVisible="{Binding !HasSelectedConversation}" HorizontalAlignment="Center" VerticalAlignment="Center">
           <Border Background="#161A25"
                   BorderBrush="#232A3B"
                   BorderThickness="1"
                   CornerRadius="20"
                   Padding="36,30"
-                  MaxWidth="460">
+                  MaxWidth="480">
             <StackPanel Spacing="14" HorizontalAlignment="Center">
               <Border Width="64" Height="64" CornerRadius="32" Background="#1E293B" HorizontalAlignment="Center">
                 <TextBlock Text="◈" FontSize="30" Foreground="#60A5FA" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -262,32 +295,36 @@
                          FontWeight="Bold"
                          Foreground="#F8FAFC"
                          HorizontalAlignment="Center" />
-              <TextBlock Text="Выберите собеседника в списке слева, чтобы открыть личный чат в локальной сети."
+              <TextBlock Text="Выберите личный чат или группу слева, либо создайте новую группу / LAN-комнату."
                          TextWrapping="Wrap"
                          TextAlignment="Center"
                          FontSize="14"
                          Foreground="#94A3B8" />
-              <Border Background="#11141D" CornerRadius="12" Padding="14,10" Margin="0,6,0,0">
+              <Border Background="#11141D" CornerRadius="12" Padding="14,10" Margin="0,4,0,0">
                 <StackPanel Spacing="4">
                   <TextBlock Text="{Binding LocalDisplayName, StringFormat='Ваш профиль: {0}'}" FontSize="12" Foreground="#CBD5E1" />
                   <TextBlock Text="{Binding LocalEndpointText, StringFormat='TCP-узел: {0}'}" FontSize="12" Foreground="#64748B" />
                   <TextBlock Text="{Binding OnlinePeersCount, StringFormat='Обнаружено пиров онлайн: {0}'}" FontSize="12" Foreground="#4ADE80" />
                 </StackPanel>
               </Border>
+              <Button Classes="primaryBtn"
+                      HorizontalAlignment="Center"
+                      Command="{Binding OpenGroupModalCommand}"
+                      Content="+ Создать группу / LAN-комнаты" />
             </StackPanel>
           </Border>
         </Grid>
 
         <!-- Active Conversation -->
-        <Grid IsVisible="{Binding HasSelectedPeer}" RowDefinitions="Auto,*,Auto,Auto">
+        <Grid IsVisible="{Binding HasSelectedConversation}" RowDefinitions="Auto,*,Auto,Auto">
 
           <!-- Chat Header -->
           <Border Grid.Row="0" Background="#141824" BorderBrush="#1F2535" BorderThickness="0,0,0,1" Padding="20,12">
             <Grid ColumnDefinitions="Auto,*,Auto">
               <Grid Grid.Column="0" Width="40" Height="40" Margin="0,0,12,0">
                 <Border CornerRadius="20"
-                        Background="{Binding SelectedPeer.AvatarColorHex, Converter={x:Static conv:MessengerConverters.HexToBrush}}">
-                  <TextBlock Text="{Binding SelectedPeer.DisplayName, Converter={x:Static conv:MessengerConverters.Initials}}"
+                        Background="{Binding SelectedConversation.AvatarColorHex, Converter={x:Static conv:MessengerConverters.HexToBrush}}">
+                  <TextBlock Text="{Binding SelectedConversation.AvatarText}"
                              Foreground="#0F1219"
                              FontWeight="Bold"
                              FontSize="14"
@@ -295,7 +332,8 @@
                              VerticalAlignment="Center" />
                 </Border>
                 <Ellipse Width="11" Height="11"
-                         Fill="{Binding SelectedPeer.Status, Converter={x:Static conv:MessengerConverters.StatusToBrush}}"
+                         IsVisible="{Binding SelectedConversation.ShowStatusDot}"
+                         Fill="{Binding SelectedConversation.Status, Converter={x:Static conv:MessengerConverters.StatusToBrush}}"
                          Stroke="#141824"
                          StrokeThickness="2"
                          HorizontalAlignment="Right"
@@ -304,31 +342,33 @@
 
               <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                 <StackPanel Orientation="Horizontal" Spacing="8">
-                  <TextBlock Text="{Binding SelectedPeer.DisplayName}"
+                  <TextBlock Text="{Binding SelectedConversation.Title}"
                              FontSize="16"
                              FontWeight="Bold"
                              Foreground="#F8FAFC" />
                   <Border Background="#232B3E" CornerRadius="6" Padding="6,2" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding SelectedPeer.ClientKind, Converter={x:Static conv:MessengerConverters.ClientKindToTag}}"
+                    <TextBlock Text="{Binding SelectedConversation.TagText}"
                                FontSize="10"
                                FontWeight="SemiBold"
                                Foreground="#93C5FD" />
                   </Border>
                 </StackPanel>
-                <StackPanel Orientation="Horizontal" Spacing="6">
-                  <TextBlock Text="{Binding SelectedPeer.Status, Converter={x:Static conv:MessengerConverters.StatusToLabel}}"
-                             FontSize="12"
-                             Foreground="#94A3B8" />
-                  <TextBlock Text="{Binding SelectedPeer.StatusText, StringFormat='· {0}'}"
-                             IsVisible="{Binding SelectedPeer.StatusText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                             FontSize="12"
-                             Foreground="#64748B" />
-                </StackPanel>
+                <TextBlock Text="{Binding SelectedConversation.HeaderSubtitle}"
+                           FontSize="12"
+                           Foreground="#94A3B8"
+                           TextTrimming="CharacterEllipsis" />
               </StackPanel>
 
-              <Border Grid.Column="2" Background="#1B2130" CornerRadius="8" Padding="10,5" VerticalAlignment="Center">
-                <TextBlock Text="{Binding SelectedPeer.EndPointText}" FontSize="12" Foreground="#94A3B8" />
-              </Border>
+              <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Border Background="#1B2130" CornerRadius="8" Padding="10,5" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding SelectedConversation.EndPointText}" FontSize="12" Foreground="#94A3B8" />
+                </Border>
+                <Button Classes="dangerGhostBtn"
+                        IsVisible="{Binding IsSelectedGroup}"
+                        Command="{Binding LeaveSelectedGroupCommand}"
+                        Content="Выйти"
+                        ToolTip.Tip="Покинуть группу" />
+              </StackPanel>
             </Grid>
           </Border>
 
@@ -359,6 +399,11 @@
                             Padding="14,10"
                             MaxWidth="560">
                       <StackPanel Spacing="4">
+                        <TextBlock IsVisible="{Binding ShowSenderName}"
+                                   Text="{Binding SenderName}"
+                                   Foreground="{Binding SenderColorHex, Converter={x:Static conv:MessengerConverters.HexToBrush}}"
+                                   FontSize="12"
+                                   FontWeight="Bold" />
                         <SelectableTextBlock Text="{Binding Text}"
                                              TextWrapping="Wrap"
                                              FontSize="14"
@@ -382,8 +427,8 @@
 
           <!-- Typing Indicator Strip -->
           <Border Grid.Row="2" Padding="24,2,24,6" MinHeight="22">
-            <TextBlock IsVisible="{Binding SelectedPeer.IsTyping}"
-                       Text="{Binding SelectedPeer.DisplayName, StringFormat='● {0} печатает...'}"
+            <TextBlock IsVisible="{Binding SelectedConversation.IsTyping}"
+                       Text="{Binding SelectedConversation.TypingLabel, StringFormat='● {0}'}"
                        FontSize="12"
                        FontStyle="Italic"
                        Foreground="#60A5FA" />
@@ -506,6 +551,99 @@
             <Button Classes="primaryBtn" Content="Сохранить" Command="{Binding SaveProfileCommand}" />
           </StackPanel>
         </StackPanel>
+      </Border>
+    </Grid>
+
+    <!-- 5. Create Group / Join Public LAN Rooms Modal Overlay -->
+    <Grid Grid.Column="0" Grid.ColumnSpan="3"
+          IsVisible="{Binding IsGroupModalOpen}"
+          Background="#B007090E"
+          PointerPressed="GroupBackdrop_PointerPressed">
+      <Border Background="#161A25"
+              BorderBrush="#2B344B"
+              BorderThickness="1"
+              CornerRadius="18"
+              Padding="26"
+              Width="480"
+              MaxHeight="620"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              PointerPressed="ModalCard_PointerPressed">
+        <ScrollViewer>
+          <StackPanel Spacing="15">
+            <TextBlock Text="Группы и LAN-комнаты" FontSize="19" FontWeight="Bold" Foreground="#F8FAFC" />
+
+            <!-- Discovered Public LAN Rooms -->
+            <StackPanel IsVisible="{Binding HasAvailablePublicRooms}" Spacing="8">
+              <TextBlock Text="Открытые комнаты в локальной сети" FontSize="12" Foreground="#5EEAD4" FontWeight="SemiBold" />
+              <ItemsControl ItemsSource="{Binding AvailablePublicRooms}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:PublicRoomViewModel">
+                    <Border Background="#11141D" CornerRadius="10" Padding="10,8" Margin="0,2">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <StackPanel Grid.Column="0" Spacing="2">
+                          <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" Foreground="#F1F5F9" />
+                          <TextBlock Text="{Binding Subtitle}" FontSize="11" Foreground="#94A3B8" />
+                        </StackPanel>
+                        <Button Grid.Column="1"
+                                Classes="primaryBtn"
+                                Padding="12,6"
+                                Tag="{Binding GroupId}"
+                                Click="JoinPublicRoomBtn_Click"
+                                Content="Войти" />
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+
+            <!-- New Group Form -->
+            <StackPanel Spacing="6">
+              <TextBlock Text="Название новой группы" FontSize="12" Foreground="#94A3B8" FontWeight="SemiBold" />
+              <TextBox Classes="modernInput" Watermark="Например: Команда или #general" Text="{Binding NewGroupTitle}" />
+            </StackPanel>
+
+            <StackPanel Spacing="6">
+              <TextBlock Text="Тип чата" FontSize="12" Foreground="#94A3B8" FontWeight="SemiBold" />
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Classes="pillBtn"
+                        Classes.active="{Binding IsPrivateGroupSelected}"
+                        Command="{Binding SetNewGroupKindCommand}"
+                        CommandParameter="False"
+                        Content="Приватная группа" />
+                <Button Classes="pillBtn"
+                        Classes.active="{Binding IsPublicRoomSelected}"
+                        Command="{Binding SetNewGroupKindCommand}"
+                        CommandParameter="True"
+                        Content="Публичная LAN-комната" />
+              </StackPanel>
+            </StackPanel>
+
+            <StackPanel Spacing="6">
+              <TextBlock Text="Участники" FontSize="12" Foreground="#94A3B8" FontWeight="SemiBold" />
+              <Border Background="#11141D" CornerRadius="10" Padding="10,6" MaxHeight="160">
+                <ScrollViewer>
+                  <ItemsControl ItemsSource="{Binding SelectablePeers}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:SelectablePeerViewModel">
+                        <CheckBox IsChecked="{Binding IsSelected}"
+                                  Content="{Binding DisplayName}"
+                                  Foreground="#E2E8F0"
+                                  Margin="0,2" />
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+              </Border>
+            </StackPanel>
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10" Margin="0,4,0,0">
+              <Button Classes="ghostBtn" Content="Отмена" Command="{Binding CloseGroupModalCommand}" />
+              <Button Classes="primaryBtn" Content="Создать" Command="{Binding CreateGroupCommand}" />
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
       </Border>
     </Grid>
 
