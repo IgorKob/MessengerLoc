@@ -48,5 +48,16 @@ public enum MessageDeliveryState
     Sent = 1,
     Delivered = 2,
     Read = 3,
-    Failed = 4
+    Failed = 4,
+    Queued = 5
+}
+
+/// <summary>
+/// Kind of queued outbound mutation awaiting peer delivery/acknowledgement.
+/// </summary>
+public enum PendingOpKind
+{
+    Send = 0,
+    Edit = 1,
+    Delete = 2
 }

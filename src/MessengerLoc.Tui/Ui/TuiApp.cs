@@ -13,9 +13,11 @@ public sealed class TuiApp : IAsyncDisposable
     {
         Contacts,
         Filter,
+        Messages,
         Composer,
         ProfileModal,
-        GroupModal
+        GroupModal,
+        DeleteConfirmModal
     }
 
     private enum SidebarCategory
@@ -72,6 +74,7 @@ public sealed class TuiApp : IAsyncDisposable
     private Action<Guid>? _groupRemovedHandler;
     private Action? _publicRoomsChangedHandler;
     private Action<ChatMessage>? _messageReceivedHandler;
+    private Action<ChatMessage>? _messageUpdatedHandler;
     private Action<Guid, MessageDeliveryState>? _messageStateChangedHandler;
     private Action<Guid, bool>? _typingChangedHandler;
     private Action<UserProfile>? _profileChangedHandler;
@@ -84,6 +87,9 @@ public sealed class TuiApp : IAsyncDisposable
     private Guid? _selectedConversationId;
     private ConversationKind _selectedKind = ConversationKind.Direct;
     private List<ChatMessage> _activeMessages = [];
+    private Guid? _selectedMessageId;
+    private Guid? _editingMessageId;
+    private Guid? _pendingDeleteMessageId;
 
     private FocusArea _focus = FocusArea.Contacts;
     private FocusArea _focusBeforeModal = FocusArea.Contacts;
@@ -289,6 +295,27 @@ public sealed class TuiApp : IAsyncDisposable
             }
         });
         _node.MessageStateChanged += _messageStateChangedHandler;
+
+        _messageUpdatedHandler = msg => _uiQueue.Writer.TryWrite(() =>
+        {
+            RefreshAllSnapshots();
+            if (_selectedConversationId == msg.ConversationId)
+            {
+                var idx = _activeMessages.FindIndex(m => m.MessageId == msg.MessageId);
+                if (idx >= 0)
+                {
+                    _activeMessages[idx] = msg;
+                }
+            }
+
+            if (_editingMessageId == msg.MessageId && msg.IsDeleted)
+            {
+                _editingMessageId = null;
+                _composer.Clear();
+                _composerCursor = 0;
+            }
+        });
+        _node.MessageUpdated += _messageUpdatedHandler;
 
         _typingChangedHandler = (_, _) => _uiQueue.Writer.TryWrite(RefreshAllSnapshots);
         _node.TypingChanged += _typingChangedHandler;
@@ -503,6 +530,14 @@ public sealed class TuiApp : IAsyncDisposable
         _selectedConversationId = conversationId;
         _selectedKind = kind;
         _chatScrollFromBottom = 0;
+        _selectedMessageId = null;
+        _pendingDeleteMessageId = null;
+        if (_editingMessageId.HasValue)
+        {
+            _editingMessageId = null;
+            _composer.Clear();
+            _composerCursor = 0;
+        }
         _activeMessages = [];
         _node.SetActiveConversation(conversationId);
 
@@ -571,6 +606,18 @@ public sealed class TuiApp : IAsyncDisposable
             return;
         }
 
+        if (_focus == FocusArea.DeleteConfirmModal)
+        {
+            HandleDeleteModalKey(key);
+            return;
+        }
+
+        if (key.Modifiers.HasFlag(ConsoleModifiers.Control) && key.Key == ConsoleKey.E)
+        {
+            StartEditingSelectedOrLast();
+            return;
+        }
+
         if (key.Key == ConsoleKey.F2)
         {
             OpenProfileModal();
@@ -628,6 +675,9 @@ public sealed class TuiApp : IAsyncDisposable
                 break;
             case FocusArea.Filter:
                 HandleFilterKey(key);
+                break;
+            case FocusArea.Messages:
+                HandleMessagesKey(key);
                 break;
             case FocusArea.Composer:
                 await HandleComposerKeyAsync(key).ConfigureAwait(false);
@@ -714,7 +764,22 @@ public sealed class TuiApp : IAsyncDisposable
     {
         if (key.Key == ConsoleKey.Escape)
         {
+            if (_editingMessageId.HasValue)
+            {
+                _editingMessageId = null;
+                _composer.Clear();
+                _composerCursor = 0;
+                return;
+            }
+
             _focus = FocusArea.Contacts;
+            return;
+        }
+
+        if (key.Key == ConsoleKey.UpArrow && _composer.Length == 0 && _activeMessages.Count > 0 && !_editingMessageId.HasValue)
+        {
+            _selectedMessageId = _activeMessages[^1].MessageId;
+            _focus = FocusArea.Messages;
             return;
         }
 
@@ -785,6 +850,19 @@ public sealed class TuiApp : IAsyncDisposable
             return Task.CompletedTask;
         }
 
+        if (_editingMessageId is { } editingId)
+        {
+            _editingMessageId = null;
+            _selectedMessageId = editingId;
+            _composer.Clear();
+            _composerCursor = 0;
+
+            RunBackground(
+                () => _node.EditMessageAsync(editingId, text, _cts.Token),
+                "Ошибка редактирования");
+            return Task.CompletedTask;
+        }
+
         var targetId = _selectedConversationId.Value;
         var kind = _selectedKind;
 
@@ -805,6 +883,145 @@ public sealed class TuiApp : IAsyncDisposable
             "Ошибка отправки");
 
         return Task.CompletedTask;
+    }
+
+    private void StartEditingMessage(ChatMessage msg)
+    {
+        if (!msg.IsOutgoing || msg.IsDeleted)
+        {
+            return;
+        }
+
+        _editingMessageId = msg.MessageId;
+        _selectedMessageId = msg.MessageId;
+        _composer.Clear();
+        _composer.Append(msg.Text);
+        _composerCursor = _composer.Length;
+        _focus = FocusArea.Composer;
+    }
+
+    private void StartEditingSelectedOrLast()
+    {
+        var selected = _selectedMessageId.HasValue
+            ? _activeMessages.FirstOrDefault(m => m.MessageId == _selectedMessageId.Value)
+            : null;
+        if (selected is not null && selected.IsOutgoing && !selected.IsDeleted)
+        {
+            StartEditingMessage(selected);
+            return;
+        }
+
+        var lastMine = _activeMessages.LastOrDefault(m => m.IsOutgoing && !m.IsDeleted);
+        if (lastMine is not null)
+        {
+            StartEditingMessage(lastMine);
+        }
+    }
+
+    private void OpenDeleteConfirmModal(ChatMessage msg)
+    {
+        if (!msg.IsOutgoing || msg.IsDeleted)
+        {
+            return;
+        }
+
+        _pendingDeleteMessageId = msg.MessageId;
+        _focusBeforeModal = FocusArea.Messages;
+        _focus = FocusArea.DeleteConfirmModal;
+    }
+
+    private void HandleMessagesKey(ConsoleKeyInfo key)
+    {
+        if (key.Key == ConsoleKey.Escape)
+        {
+            _selectedMessageId = null;
+            _focus = FocusArea.Composer;
+            return;
+        }
+
+        if (_activeMessages.Count == 0)
+        {
+            _focus = FocusArea.Composer;
+            return;
+        }
+
+        var idx = _selectedMessageId.HasValue
+            ? _activeMessages.FindIndex(m => m.MessageId == _selectedMessageId.Value)
+            : _activeMessages.Count - 1;
+        if (idx < 0) idx = _activeMessages.Count - 1;
+
+        if (key.Key == ConsoleKey.UpArrow)
+        {
+            idx = Math.Max(0, idx - 1);
+            _selectedMessageId = _activeMessages[idx].MessageId;
+            return;
+        }
+
+        if (key.Key == ConsoleKey.DownArrow)
+        {
+            if (idx >= _activeMessages.Count - 1)
+            {
+                _selectedMessageId = null;
+                _focus = FocusArea.Composer;
+                return;
+            }
+
+            _selectedMessageId = _activeMessages[idx + 1].MessageId;
+            return;
+        }
+
+        var current = _activeMessages[idx];
+        if (key.Key is ConsoleKey.E or ConsoleKey.F4 or ConsoleKey.Enter)
+        {
+            if (current.IsOutgoing && !current.IsDeleted)
+            {
+                StartEditingMessage(current);
+            }
+            else
+            {
+                ShowToast("Недоступно", "Можно редактировать только свои сообщения", Theme.Away);
+            }
+
+            return;
+        }
+
+        if (key.Key is ConsoleKey.Delete or ConsoleKey.Backspace or ConsoleKey.D)
+        {
+            if (current.IsOutgoing && !current.IsDeleted)
+            {
+                OpenDeleteConfirmModal(current);
+            }
+            else
+            {
+                ShowToast("Недоступно", "Можно удалять только свои сообщения", Theme.Away);
+            }
+        }
+    }
+
+    private void HandleDeleteModalKey(ConsoleKeyInfo key)
+    {
+        if (key.Key == ConsoleKey.Escape)
+        {
+            _pendingDeleteMessageId = null;
+            _focus = _focusBeforeModal;
+            return;
+        }
+
+        if (key.Key == ConsoleKey.Enter)
+        {
+            ConfirmDeleteMessage();
+        }
+    }
+
+    private void ConfirmDeleteMessage()
+    {
+        var id = _pendingDeleteMessageId;
+        _pendingDeleteMessageId = null;
+        _focus = FocusArea.Messages;
+        if (id.HasValue)
+        {
+            RunBackground(() => _node.DeleteMessageAsync(id.Value, _cts.Token), "Ошибка удаления");
+        }
     }
 
     private void NotifyTyping()
@@ -1073,6 +1290,10 @@ public sealed class TuiApp : IAsyncDisposable
         else if (_focus == FocusArea.GroupModal)
         {
             RenderGroupModal(width, height);
+        }
+        else if (_focus == FocusArea.DeleteConfirmModal)
+        {
+            RenderDeleteConfirmModal(width, height);
         }
     }
 
@@ -1388,9 +1609,37 @@ public sealed class TuiApp : IAsyncDisposable
 
         RenderMessagesViewport(x, msgAreaTop, width, msgAreaHeight, peer?.DisplayName ?? group?.Title ?? "Chat");
 
-        // Typing strip
+        // Typing strip / selected message quick actions
         DrawingPrimitives.FillRect(_buffer, x, typingY, width, 1, Theme.BgBase);
-        if (group is not null && group.TypingMembers.Count > 0)
+        var selectedMsg = _selectedMessageId.HasValue
+            ? _activeMessages.FirstOrDefault(m => m.MessageId == _selectedMessageId.Value)
+            : null;
+        if (selectedMsg is not null && selectedMsg.IsOutgoing && !selectedMsg.IsDeleted && !_editingMessageId.HasValue)
+        {
+            const string hintText = "Выбрано ваше сообщение:";
+            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, hintText, Theme.TextMuted, Theme.BgBase, Math.Min(hintText.Length, Math.Max(0, width - 28)));
+            const string editBtn = " [E] Редактировать ";
+            const string delBtn = " [Del] Удалить ";
+            var ex = Math.Min(x + 2 + hintText.Length + 1, x + width - editBtn.Length - delBtn.Length - 3);
+            if (ex > x + 2)
+            {
+                DrawingPrimitives.DrawText(_buffer, ex, typingY, editBtn, Theme.TextDark, Theme.Accent, editBtn.Length, CellStyle.Bold);
+                RegisterClick(ex, typingY, editBtn.Length, 1, () =>
+                {
+                    StartEditingMessage(selectedMsg);
+                    return Task.CompletedTask;
+                });
+
+                var dx = ex + editBtn.Length + 1;
+                DrawingPrimitives.DrawText(_buffer, dx, typingY, delBtn, Theme.TextDark, Theme.Busy, delBtn.Length, CellStyle.Bold);
+                RegisterClick(dx, typingY, delBtn.Length, 1, () =>
+                {
+                    OpenDeleteConfirmModal(selectedMsg);
+                    return Task.CompletedTask;
+                });
+            }
+        }
+        else if (group is not null && group.TypingMembers.Count > 0)
         {
             var who = string.Join(", ", group.TypingMembers);
             var suffix = group.TypingMembers.Count == 1 ? "печатает..." : "печатают...";
@@ -1402,8 +1651,12 @@ public sealed class TuiApp : IAsyncDisposable
         }
 
         // Composer box
+        var isEditing = _editingMessageId.HasValue;
         var composerFocused = _focus == FocusArea.Composer;
-        var composerBorder = composerFocused ? Theme.BorderFocus : Theme.BorderIdle;
+        var composerBorder = isEditing ? Theme.Away : (composerFocused ? Theme.BorderFocus : Theme.BorderIdle);
+        var composerTitle = isEditing
+            ? "Редактирование (Enter — сохранить, Esc — отмена)"
+            : (composerFocused ? "Message (Enter — отправить, Ctrl+E / ↑ — сообщения)" : "Message [Click or Tab to focus]");
         DrawingPrimitives.DrawRoundedBox(
             _buffer,
             x,
@@ -1412,8 +1665,8 @@ public sealed class TuiApp : IAsyncDisposable
             composerHeight,
             composerBorder,
             Theme.BgPanel,
-            composerFocused ? "Message (Enter to send)" : "Message [Click or Tab to focus]",
-            composerFocused ? Theme.Accent : Theme.TextMuted);
+            composerTitle,
+            isEditing ? Theme.Away : (composerFocused ? Theme.Accent : Theme.TextMuted));
 
         RegisterClick(x, composerY, width, composerHeight, () =>
         {
@@ -1421,7 +1674,7 @@ public sealed class TuiApp : IAsyncDisposable
             return Task.CompletedTask;
         });
 
-        const string sendBtnLabel = "Send ▸";
+        var sendBtnLabel = isEditing ? "Save ▸" : "Send ▸";
         var sendBtnW = sendBtnLabel.Length + 2;
         var sendBtnX = x + width - sendBtnW - 2;
         var hasDraft = _composer.Length > 0;
@@ -1517,8 +1770,10 @@ public sealed class TuiApp : IAsyncDisposable
                 });
             }
 
+            var isSelectedMsg = _selectedMessageId == msg.MessageId;
+            var displayText = msg.IsDeleted ? "⊘ Сообщение удалено" : msg.Text;
             var textWrapW = Math.Max(8, maxBubbleW - 4);
-            var wrapped = DrawingPrimitives.WrapText(msg.Text, textWrapW);
+            var wrapped = DrawingPrimitives.WrapText(displayText, textWrapW);
             var longestLine = wrapped.Max(l => l.Length);
 
             var showSenderHeader = msg.ConversationKind == ConversationKind.Group && !msg.IsOutgoing;
@@ -1529,21 +1784,42 @@ public sealed class TuiApp : IAsyncDisposable
             }
 
             var timeStr = localTime.ToString("HH:mm");
-            var (receiptStr, receiptColor) = GetDeliveryGlyph(msg);
-            var metaStr = msg.IsOutgoing ? $"{timeStr} {receiptStr}" : timeStr;
+            var editedPrefix = (!msg.IsDeleted && msg.EditVersion > 0) ? "изм. " : string.Empty;
+            var (receiptStr, receiptColor) = msg.IsDeleted ? (string.Empty, Theme.TextMuted) : GetDeliveryGlyph(msg);
+            var metaStr = msg.IsOutgoing && receiptStr.Length > 0
+                ? $"{editedPrefix}{timeStr} {receiptStr}"
+                : $"{editedPrefix}{timeStr}";
 
             var bubbleInnerW = Math.Max(longestLine, metaStr.Length) + 2;
             var bubbleW = Math.Min(maxBubbleW, bubbleInnerW + 2);
             var bubbleX = msg.IsOutgoing ? x + width - 2 - bubbleW : x + 2;
 
-            var fill = msg.IsOutgoing ? Theme.BgOutgoingBubble : Theme.BgIncomingBubble;
-            var border = msg.IsOutgoing ? Theme.BorderOutgoing : Theme.BorderIncoming;
+            var fill = msg.IsDeleted
+                ? Theme.BgBase
+                : (msg.IsOutgoing ? Theme.BgOutgoingBubble : Theme.BgIncomingBubble);
+            var border = isSelectedMsg
+                ? Theme.Accent
+                : (msg.IsDeleted ? Theme.TextDim : (msg.IsOutgoing ? Theme.BorderOutgoing : Theme.BorderIncoming));
+            var textFg = msg.IsDeleted ? Theme.TextMuted : Theme.TextPrimary;
+            var textStyle = msg.IsDeleted ? CellStyle.Italic : CellStyle.None;
+            var capturedMsgId = msg.MessageId;
+
+            void RegisterBubbleClick(int rowY)
+            {
+                RegisterClick(bubbleX, rowY, bubbleW, 1, () =>
+                {
+                    _selectedMessageId = capturedMsgId;
+                    _focus = FocusArea.Messages;
+                    return Task.CompletedTask;
+                });
+            }
 
             renderedLines.Add(rowY =>
             {
                 _buffer.SetCell(bubbleX, rowY, '╭', border, Theme.BgBase);
                 for (var i = 1; i < bubbleW - 1; i++) _buffer.SetCell(bubbleX + i, rowY, '─', border, Theme.BgBase);
                 _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '╮', border, Theme.BgBase);
+                RegisterBubbleClick(rowY);
             });
 
             if (showSenderHeader)
@@ -1555,6 +1831,7 @@ public sealed class TuiApp : IAsyncDisposable
                     DrawingPrimitives.FillRect(_buffer, bubbleX + 1, rowY, bubbleW - 2, 1, fill);
                     DrawingPrimitives.DrawText(_buffer, bubbleX + 2, rowY, senderLabel, senderColor, fill, bubbleW - 4, CellStyle.Bold);
                     _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '│', border, fill);
+                    RegisterBubbleClick(rowY);
                 });
             }
 
@@ -1565,8 +1842,9 @@ public sealed class TuiApp : IAsyncDisposable
                 {
                     _buffer.SetCell(bubbleX, rowY, '│', border, fill);
                     DrawingPrimitives.FillRect(_buffer, bubbleX + 1, rowY, bubbleW - 2, 1, fill);
-                    DrawingPrimitives.DrawText(_buffer, bubbleX + 2, rowY, captured, Theme.TextPrimary, fill, bubbleW - 4);
+                    DrawingPrimitives.DrawText(_buffer, bubbleX + 2, rowY, captured, textFg, fill, bubbleW - 4, textStyle);
                     _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '│', border, fill);
+                    RegisterBubbleClick(rowY);
                 });
             }
 
@@ -1577,11 +1855,14 @@ public sealed class TuiApp : IAsyncDisposable
                 _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '╯', border, Theme.BgBase);
 
                 var metaX = bubbleX + bubbleW - metaStr.Length - 2;
-                DrawingPrimitives.DrawText(_buffer, metaX, rowY, timeStr, Theme.TextMuted, Theme.BgBase, timeStr.Length);
-                if (msg.IsOutgoing)
+                var timeBlock = $"{editedPrefix}{timeStr}";
+                DrawingPrimitives.DrawText(_buffer, metaX, rowY, timeBlock, Theme.TextMuted, Theme.BgBase, timeBlock.Length);
+                if (msg.IsOutgoing && receiptStr.Length > 0)
                 {
-                    DrawingPrimitives.DrawText(_buffer, metaX + timeStr.Length + 1, rowY, receiptStr, receiptColor, Theme.BgBase, receiptStr.Length, CellStyle.Bold);
+                    DrawingPrimitives.DrawText(_buffer, metaX + timeBlock.Length + 1, rowY, receiptStr, receiptColor, Theme.BgBase, receiptStr.Length, CellStyle.Bold);
                 }
+
+                RegisterBubbleClick(rowY);
             });
         }
 
@@ -1634,7 +1915,8 @@ public sealed class TuiApp : IAsyncDisposable
             $"Узел: {_node.LocalAddress}:{_node.ListeningPort}  ·  Онлайн: {online}  ·  Групп: {_allGroups.Count}  ·  LAN-комнат: {_publicRooms.Count}",
             "",
             "  [Мышь]    Клик по чатам, кнопкам, скролл колесом",
-            "  [↑ / ↓]   Выбрать чат или группу слева",
+            "  [↑ / ↓]   Выбрать чат слева (в пустом поле ввода — выбор сообщения)",
+            "  [Ctrl+E]  Редактировать своё сообщение (в списке: E / Del)",
             "  [Enter]   Открыть чат и начать писать",
             "  [  F2 ]   Профиль и статус",
             "  [  F3 ]   Создать группу / войти в LAN-комнату",
@@ -1964,6 +2246,53 @@ public sealed class TuiApp : IAsyncDisposable
         });
     }
 
+    private void RenderDeleteConfirmModal(int screenWidth, int screenHeight)
+    {
+        DrawingPrimitives.DimRect(_buffer, 0, 0, screenWidth, screenHeight);
+        RegisterClick(0, 0, screenWidth, screenHeight, () =>
+        {
+            _pendingDeleteMessageId = null;
+            _focus = _focusBeforeModal;
+            return Task.CompletedTask;
+        });
+
+        var modalW = Math.Clamp(screenWidth - 6, Math.Min(36, screenWidth), 54);
+        const int modalH = 9;
+        var mx = Math.Max(0, (screenWidth - modalW) / 2);
+        var my = Math.Max(0, (screenHeight - modalH) / 2);
+
+        DrawingPrimitives.DrawRoundedBox(_buffer, mx, my, modalW, modalH, Theme.Busy, Theme.BgPanel, "Удалить сообщение?", Theme.Busy);
+        RegisterClick(mx, my, modalW, modalH, () => Task.CompletedTask);
+
+        var targetMsg = _pendingDeleteMessageId.HasValue
+            ? _activeMessages.FirstOrDefault(m => m.MessageId == _pendingDeleteMessageId.Value)
+            : null;
+        var preview = targetMsg is null ? "Сообщение будет удалено у всех участников." : $"«{targetMsg.Text.Replace('\n', ' ')}»";
+        DrawingPrimitives.DrawText(_buffer, mx + 2, my + 2, preview, Theme.TextSecondary, Theme.BgPanel, modalW - 4);
+        DrawingPrimitives.DrawText(_buffer, mx + 2, my + 4, "У всех участников оно сменится на «Сообщение удалено».", Theme.TextMuted, Theme.BgPanel, modalW - 4, CellStyle.Italic);
+
+        const string delLabel = " Удалить (Enter) ";
+        const string cancelLabel = " Отмена (Esc) ";
+        var btnY = my + modalH - 2;
+        var cancelX = mx + modalW - cancelLabel.Length - 2;
+        var delX = Math.Max(mx + 2, cancelX - delLabel.Length - 2);
+
+        DrawingPrimitives.DrawText(_buffer, delX, btnY, delLabel, Theme.TextDark, Theme.Busy, delLabel.Length, CellStyle.Bold);
+        RegisterClick(delX, btnY, delLabel.Length, 1, () =>
+        {
+            ConfirmDeleteMessage();
+            return Task.CompletedTask;
+        });
+
+        DrawingPrimitives.DrawText(_buffer, cancelX, btnY, cancelLabel, Theme.TextPrimary, Theme.BgSurface, cancelLabel.Length);
+        RegisterClick(cancelX, btnY, cancelLabel.Length, 1, () =>
+        {
+            _pendingDeleteMessageId = null;
+            _focus = _focusBeforeModal;
+            return Task.CompletedTask;
+        });
+    }
+
     private void RenderModalField(int x, int y, int width, string label, string value, bool focused)
     {
         DrawingPrimitives.DrawText(_buffer, x, y, label, focused ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, width, CellStyle.Bold);
@@ -1997,6 +2326,7 @@ public sealed class TuiApp : IAsyncDisposable
     private (string Glyph, RgbColor Color) GetDeliveryGlyph(ChatMessage msg) => msg.DeliveryState switch
     {
         MessageDeliveryState.Sending => (SpinnerFrames[_spinnerTick].ToString(), Theme.Away),
+        MessageDeliveryState.Queued => ("◷", Theme.Away),
         MessageDeliveryState.Sent => ("✓", Theme.TextSecondary),
         MessageDeliveryState.Delivered => ("✓✓", Theme.TextSecondary),
         MessageDeliveryState.Read => ("✓✓", Theme.Teal),
@@ -2011,6 +2341,7 @@ public sealed class TuiApp : IAsyncDisposable
         if (_groupRemovedHandler is not null) _node.GroupRemoved -= _groupRemovedHandler;
         if (_publicRoomsChangedHandler is not null) _node.PublicRoomsChanged -= _publicRoomsChangedHandler;
         if (_messageReceivedHandler is not null) _node.MessageReceived -= _messageReceivedHandler;
+        if (_messageUpdatedHandler is not null) _node.MessageUpdated -= _messageUpdatedHandler;
         if (_messageStateChangedHandler is not null) _node.MessageStateChanged -= _messageStateChangedHandler;
         if (_typingChangedHandler is not null) _node.TypingChanged -= _typingChangedHandler;
         if (_profileChangedHandler is not null) _node.ProfileChanged -= _profileChangedHandler;

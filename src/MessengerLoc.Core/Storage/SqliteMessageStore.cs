@@ -10,6 +10,9 @@ namespace MessengerLoc.Core.Storage;
 /// </summary>
 public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDisposable
 {
+    private const string MessageColumns =
+        "MessageId, ConversationId, ConversationKind, SenderId, SenderName, IsOutgoing, Text, TimestampUtcMs, DeliveryState, EditVersion, EditedAtUtcMs, IsDeleted, DeletedAtUtcMs";
+
     private readonly string _databasePath;
     private readonly string _connectionString;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -75,12 +78,21 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
             {
                 msgCmd.Transaction = tx;
                 msgCmd.CommandText = """
-                    INSERT INTO Messages (MessageId, ConversationId, ConversationKind, SenderId, SenderName, IsOutgoing, Text, TimestampUtcMs, DeliveryState)
-                    VALUES ($mid, $cid, $kind, $sid, $sname, $out, $text, $ts, $state)
+                    INSERT INTO Messages (
+                        MessageId, ConversationId, ConversationKind, SenderId, SenderName,
+                        IsOutgoing, Text, TimestampUtcMs, DeliveryState,
+                        EditVersion, EditedAtUtcMs, IsDeleted, DeletedAtUtcMs)
+                    VALUES (
+                        $mid, $cid, $kind, $sid, $sname,
+                        $out, $text, $ts, $state,
+                        $editVer, $editedMs, $deleted, $deletedMs)
                     ON CONFLICT(MessageId) DO UPDATE SET
-                        Text = excluded.Text,
                         DeliveryState = CASE
-                            WHEN excluded.DeliveryState > Messages.DeliveryState OR excluded.DeliveryState = $failed
+                            WHEN (Messages.DeliveryState = $sending AND excluded.DeliveryState = $queued)
+                              OR ((CASE WHEN Messages.DeliveryState = $queued THEN 0 ELSE Messages.DeliveryState END)
+                                  < (CASE WHEN excluded.DeliveryState = $queued THEN 0 ELSE excluded.DeliveryState END)
+                                  AND Messages.DeliveryState <> $failed AND excluded.DeliveryState <> $failed)
+                              OR (Messages.DeliveryState IN ($sending, $queued) AND excluded.DeliveryState = $failed)
                                 THEN excluded.DeliveryState
                             ELSE Messages.DeliveryState
                         END;
@@ -94,6 +106,12 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
                 msgCmd.Parameters.AddWithValue("$text", message.Text);
                 msgCmd.Parameters.AddWithValue("$ts", tsMs);
                 msgCmd.Parameters.AddWithValue("$state", (int)message.DeliveryState);
+                msgCmd.Parameters.AddWithValue("$editVer", message.EditVersion);
+                msgCmd.Parameters.AddWithValue("$editedMs", message.EditedAtUtc.HasValue ? message.EditedAtUtc.Value.ToUnixTimeMilliseconds() : DBNull.Value);
+                msgCmd.Parameters.AddWithValue("$deleted", message.IsDeleted ? 1 : 0);
+                msgCmd.Parameters.AddWithValue("$deletedMs", message.DeletedAtUtc.HasValue ? message.DeletedAtUtc.Value.ToUnixTimeMilliseconds() : DBNull.Value);
+                msgCmd.Parameters.AddWithValue("$sending", (int)MessageDeliveryState.Sending);
+                msgCmd.Parameters.AddWithValue("$queued", (int)MessageDeliveryState.Queued);
                 msgCmd.Parameters.AddWithValue("$failed", (int)MessageDeliveryState.Failed);
                 await msgCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -121,15 +139,111 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
                 SET DeliveryState = $newState
                 WHERE MessageId = $mid
                   AND (
-                    (DeliveryState < $newState AND DeliveryState <> $failed)
-                    OR (DeliveryState = $sending AND $newState = $failed)
+                    (DeliveryState = $sending AND $newState = $queued)
+                    OR (
+                        (CASE WHEN DeliveryState = $queued THEN 0 ELSE DeliveryState END)
+                        < (CASE WHEN $newState = $queued THEN 0 ELSE $newState END)
+                        AND DeliveryState <> $failed AND $newState <> $failed
+                    )
+                    OR (DeliveryState IN ($sending, $queued) AND $newState = $failed)
                   );
                 """;
             cmd.Parameters.AddWithValue("$mid", messageId.ToString("D"));
             cmd.Parameters.AddWithValue("$newState", (int)newState);
             cmd.Parameters.AddWithValue("$sending", (int)MessageDeliveryState.Sending);
+            cmd.Parameters.AddWithValue("$queued", (int)MessageDeliveryState.Queued);
             cmd.Parameters.AddWithValue("$failed", (int)MessageDeliveryState.Failed);
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<ChatMessage?> GetMessageAsync(Guid messageId, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT {MessageColumns} FROM Messages WHERE MessageId = $mid LIMIT 1;";
+            cmd.Parameters.AddWithValue("$mid", messageId.ToString("D"));
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                ? ReadMessage(reader)
+                : null;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> EditMessageAsync(
+        Guid messageId,
+        string newText,
+        long editVersion,
+        DateTimeOffset editedAtUtc,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Messages
+                SET Text = $text,
+                    EditVersion = $ver,
+                    EditedAtUtcMs = $editedMs
+                WHERE MessageId = $mid
+                  AND IsDeleted = 0
+                  AND EditVersion < $ver;
+                """;
+            cmd.Parameters.AddWithValue("$mid", messageId.ToString("D"));
+            cmd.Parameters.AddWithValue("$text", newText);
+            cmd.Parameters.AddWithValue("$ver", editVersion);
+            cmd.Parameters.AddWithValue("$editedMs", editedAtUtc.ToUnixTimeMilliseconds());
+            var rows = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return rows > 0;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> DeleteMessageAsync(
+        Guid messageId,
+        DateTimeOffset deletedAtUtc,
+        long? deleteVersion = null,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE Messages
+                SET Text = '',
+                    IsDeleted = 1,
+                    DeletedAtUtcMs = $deletedMs,
+                    EditVersion = CASE
+                        WHEN $targetVer IS NOT NULL AND $targetVer > EditVersion THEN $targetVer
+                        ELSE EditVersion + 1
+                    END
+                WHERE MessageId = $mid
+                  AND (IsDeleted = 0 OR ($targetVer IS NOT NULL AND $targetVer > EditVersion));
+                """;
+            cmd.Parameters.AddWithValue("$mid", messageId.ToString("D"));
+            cmd.Parameters.AddWithValue("$deletedMs", deletedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("$targetVer", deleteVersion.HasValue ? deleteVersion.Value : DBNull.Value);
+            var rows = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return rows > 0;
         }
         finally
         {
@@ -153,8 +267,8 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
 
             if (beforeUtc.HasValue)
             {
-                cmd.CommandText = """
-                    SELECT MessageId, ConversationId, ConversationKind, SenderId, SenderName, IsOutgoing, Text, TimestampUtcMs, DeliveryState
+                cmd.CommandText = $"""
+                    SELECT {MessageColumns}
                     FROM Messages
                     WHERE ConversationId = $cid AND TimestampUtcMs < $before
                     ORDER BY TimestampUtcMs DESC
@@ -164,8 +278,8 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
             }
             else
             {
-                cmd.CommandText = """
-                    SELECT MessageId, ConversationId, ConversationKind, SenderId, SenderName, IsOutgoing, Text, TimestampUtcMs, DeliveryState
+                cmd.CommandText = $"""
+                    SELECT {MessageColumns}
                     FROM Messages
                     WHERE ConversationId = $cid
                     ORDER BY TimestampUtcMs DESC
@@ -192,6 +306,136 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
         }
     }
 
+    public Task<IReadOnlyList<ChatMessage>> GetGroupSyncSnapshotAsync(
+        Guid groupId,
+        int limit = 200,
+        CancellationToken cancellationToken = default) =>
+        GetMessagesAsync(groupId, limit, null, cancellationToken);
+
+    public async Task<bool> ApplyReplicatedMessageAsync(
+        ChatMessage incoming,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            var mid = incoming.MessageId.ToString("D");
+            var tsMs = incoming.TimestampUtc.ToUnixTimeMilliseconds();
+
+            ChatMessage? existing = null;
+            await using (var findCmd = conn.CreateCommand())
+            {
+                findCmd.Transaction = tx;
+                findCmd.CommandText = $"SELECT {MessageColumns} FROM Messages WHERE MessageId = $mid LIMIT 1;";
+                findCmd.Parameters.AddWithValue("$mid", mid);
+                await using var reader = await findCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    existing = ReadMessage(reader);
+                }
+            }
+
+            var changed = false;
+            if (existing is null)
+            {
+                await using (var convCmd = conn.CreateCommand())
+                {
+                    convCmd.Transaction = tx;
+                    convCmd.CommandText = """
+                        INSERT INTO Conversations (ConversationId, Kind, Title, UpdatedAtUtcMs)
+                        VALUES ($cid, $kind, NULL, $ts)
+                        ON CONFLICT(ConversationId) DO UPDATE SET
+                            UpdatedAtUtcMs = CASE
+                                WHEN excluded.UpdatedAtUtcMs > Conversations.UpdatedAtUtcMs THEN excluded.UpdatedAtUtcMs
+                                ELSE Conversations.UpdatedAtUtcMs
+                            END;
+                        """;
+                    convCmd.Parameters.AddWithValue("$cid", incoming.ConversationId.ToString("D"));
+                    convCmd.Parameters.AddWithValue("$kind", (int)incoming.ConversationKind);
+                    convCmd.Parameters.AddWithValue("$ts", tsMs);
+                    await convCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await using (var insCmd = conn.CreateCommand())
+                {
+                    insCmd.Transaction = tx;
+                    insCmd.CommandText = """
+                        INSERT INTO Messages (
+                            MessageId, ConversationId, ConversationKind, SenderId, SenderName,
+                            IsOutgoing, Text, TimestampUtcMs, DeliveryState,
+                            EditVersion, EditedAtUtcMs, IsDeleted, DeletedAtUtcMs)
+                        VALUES (
+                            $mid, $cid, $kind, $sid, $sname,
+                            $out, $text, $ts, $state,
+                            $editVer, $editedMs, $deleted, $deletedMs);
+                        """;
+                    insCmd.Parameters.AddWithValue("$mid", mid);
+                    insCmd.Parameters.AddWithValue("$cid", incoming.ConversationId.ToString("D"));
+                    insCmd.Parameters.AddWithValue("$kind", (int)incoming.ConversationKind);
+                    insCmd.Parameters.AddWithValue("$sid", incoming.SenderId.ToString("D"));
+                    insCmd.Parameters.AddWithValue("$sname", (object?)incoming.SenderName ?? DBNull.Value);
+                    insCmd.Parameters.AddWithValue("$out", incoming.IsOutgoing ? 1 : 0);
+                    insCmd.Parameters.AddWithValue("$text", incoming.IsDeleted ? string.Empty : incoming.Text);
+                    insCmd.Parameters.AddWithValue("$ts", tsMs);
+                    insCmd.Parameters.AddWithValue("$state", (int)incoming.DeliveryState);
+                    insCmd.Parameters.AddWithValue("$editVer", incoming.EditVersion);
+                    insCmd.Parameters.AddWithValue("$editedMs", incoming.EditedAtUtc.HasValue ? incoming.EditedAtUtc.Value.ToUnixTimeMilliseconds() : DBNull.Value);
+                    insCmd.Parameters.AddWithValue("$deleted", incoming.IsDeleted ? 1 : 0);
+                    insCmd.Parameters.AddWithValue("$deletedMs", incoming.DeletedAtUtc.HasValue ? incoming.DeletedAtUtc.Value.ToUnixTimeMilliseconds() : DBNull.Value);
+                    await insCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                changed = true;
+            }
+            else if (incoming.IsDeleted && (!existing.IsDeleted || incoming.EditVersion > existing.EditVersion))
+            {
+                await using var delCmd = conn.CreateCommand();
+                delCmd.Transaction = tx;
+                delCmd.CommandText = """
+                    UPDATE Messages
+                    SET Text = '',
+                        IsDeleted = 1,
+                        DeletedAtUtcMs = $deletedMs,
+                        EditVersion = $ver
+                    WHERE MessageId = $mid;
+                    """;
+                delCmd.Parameters.AddWithValue("$mid", mid);
+                delCmd.Parameters.AddWithValue("$deletedMs", (incoming.DeletedAtUtc ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds());
+                delCmd.Parameters.AddWithValue("$ver", Math.Max(existing.EditVersion, incoming.EditVersion));
+                await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                changed = true;
+            }
+            else if (!existing.IsDeleted && !incoming.IsDeleted && incoming.EditVersion > existing.EditVersion)
+            {
+                await using var editCmd = conn.CreateCommand();
+                editCmd.Transaction = tx;
+                editCmd.CommandText = """
+                    UPDATE Messages
+                    SET Text = $text,
+                        EditVersion = $ver,
+                        EditedAtUtcMs = $editedMs
+                    WHERE MessageId = $mid;
+                    """;
+                editCmd.Parameters.AddWithValue("$mid", mid);
+                editCmd.Parameters.AddWithValue("$text", incoming.Text);
+                editCmd.Parameters.AddWithValue("$ver", incoming.EditVersion);
+                editCmd.Parameters.AddWithValue("$editedMs", (incoming.EditedAtUtc ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds());
+                await editCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                changed = true;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return changed;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<IReadOnlyList<ChatMessage>> MarkConversationReadAsync(
         Guid conversationId,
         CancellationToken cancellationToken = default)
@@ -208,8 +452,8 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
             await using (var selectCmd = conn.CreateCommand())
             {
                 selectCmd.Transaction = tx;
-                selectCmd.CommandText = """
-                    SELECT MessageId, ConversationId, ConversationKind, SenderId, SenderName, IsOutgoing, Text, TimestampUtcMs, DeliveryState
+                selectCmd.CommandText = $"""
+                    SELECT {MessageColumns}
                     FROM Messages
                     WHERE ConversationId = $cid AND IsOutgoing = 0 AND DeliveryState != $read
                     ORDER BY TimestampUtcMs ASC;
@@ -431,7 +675,6 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
                     await insMember.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
-
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -465,7 +708,216 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
                 await cmd2.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            await using (var cmd3 = conn.CreateCommand())
+            {
+                cmd3.Transaction = tx;
+                cmd3.CommandText = "DELETE FROM PendingDeliveries WHERE ConversationId = $gid;";
+                cmd3.Parameters.AddWithValue("$gid", gid);
+                await cmd3.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task EnqueuePendingDeliveryAsync(PendingDelivery item, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            var tid = item.TargetPeerId.ToString("D");
+            var mid = item.MessageId.ToString("D");
+
+            if (item.OpKind == PendingOpKind.Edit)
+            {
+                await using var delEdit = conn.CreateCommand();
+                delEdit.Transaction = tx;
+                delEdit.CommandText = """
+                    DELETE FROM PendingDeliveries
+                    WHERE TargetPeerId = $tid AND MessageId = $mid AND OpKind = $editKind AND Version <= $ver;
+                    """;
+                delEdit.Parameters.AddWithValue("$tid", tid);
+                delEdit.Parameters.AddWithValue("$mid", mid);
+                delEdit.Parameters.AddWithValue("$editKind", (int)PendingOpKind.Edit);
+                delEdit.Parameters.AddWithValue("$ver", item.Version);
+                await delEdit.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (item.OpKind == PendingOpKind.Delete)
+            {
+                await using var delOld = conn.CreateCommand();
+                delOld.Transaction = tx;
+                delOld.CommandText = """
+                    DELETE FROM PendingDeliveries
+                    WHERE TargetPeerId = $tid AND MessageId = $mid AND OpKind IN ($editKind, $deleteKind);
+                    """;
+                delOld.Parameters.AddWithValue("$tid", tid);
+                delOld.Parameters.AddWithValue("$mid", mid);
+                delOld.Parameters.AddWithValue("$editKind", (int)PendingOpKind.Edit);
+                delOld.Parameters.AddWithValue("$deleteKind", (int)PendingOpKind.Delete);
+                await delOld.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (item.OpKind == PendingOpKind.Send)
+            {
+                await using var checkCmd = conn.CreateCommand();
+                checkCmd.Transaction = tx;
+                checkCmd.CommandText = """
+                    SELECT COUNT(1) FROM PendingDeliveries
+                    WHERE TargetPeerId = $tid AND MessageId = $mid AND OpKind = $sendKind;
+                    """;
+                checkCmd.Parameters.AddWithValue("$tid", tid);
+                checkCmd.Parameters.AddWithValue("$mid", mid);
+                checkCmd.Parameters.AddWithValue("$sendKind", (int)PendingOpKind.Send);
+                if (Convert.ToInt64(await checkCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            await using (var insCmd = conn.CreateCommand())
+            {
+                insCmd.Transaction = tx;
+                insCmd.CommandText = """
+                    INSERT OR REPLACE INTO PendingDeliveries (
+                        OpId, TargetPeerId, ConversationId, MessageId, OpKind, PacketType, Payload, Version, CreatedAtUtcMs)
+                    VALUES ($opId, $tid, $cid, $mid, $opKind, $ptype, $payload, $ver, $ts);
+                    """;
+                insCmd.Parameters.AddWithValue("$opId", item.OpId.ToString("D"));
+                insCmd.Parameters.AddWithValue("$tid", tid);
+                insCmd.Parameters.AddWithValue("$cid", item.ConversationId.ToString("D"));
+                insCmd.Parameters.AddWithValue("$mid", mid);
+                insCmd.Parameters.AddWithValue("$opKind", (int)item.OpKind);
+                insCmd.Parameters.AddWithValue("$ptype", (int)item.PacketType);
+                insCmd.Parameters.AddWithValue("$payload", item.Payload);
+                insCmd.Parameters.AddWithValue("$ver", item.Version);
+                insCmd.Parameters.AddWithValue("$ts", item.CreatedAtUtc.ToUnixTimeMilliseconds());
+                await insCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<PendingDelivery>> GetPendingDeliveriesForPeerAsync(
+        Guid targetPeerId,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT OpId, TargetPeerId, ConversationId, MessageId, OpKind, PacketType, Payload, Version, CreatedAtUtcMs
+                FROM PendingDeliveries
+                WHERE TargetPeerId = $tid
+                ORDER BY CreatedAtUtcMs ASC, OpKind ASC;
+                """;
+            cmd.Parameters.AddWithValue("$tid", targetPeerId.ToString("D"));
+
+            var list = new List<PendingDelivery>();
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                list.Add(new PendingDelivery
+                {
+                    OpId = Guid.Parse(reader.GetString(0)),
+                    TargetPeerId = Guid.Parse(reader.GetString(1)),
+                    ConversationId = Guid.Parse(reader.GetString(2)),
+                    MessageId = Guid.Parse(reader.GetString(3)),
+                    OpKind = (PendingOpKind)reader.GetInt32(4),
+                    PacketType = (byte)reader.GetInt32(5),
+                    Payload = (byte[])reader[6],
+                    Version = reader.GetInt64(7),
+                    CreatedAtUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8))
+                });
+            }
+
+            return list;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task RemovePendingDeliveryByMessageAsync(
+        Guid targetPeerId,
+        Guid messageId,
+        PendingOpKind? opKind = null,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            if (opKind.HasValue)
+            {
+                cmd.CommandText = """
+                    DELETE FROM PendingDeliveries
+                    WHERE TargetPeerId = $tid AND MessageId = $mid AND OpKind = $opKind;
+                    """;
+                cmd.Parameters.AddWithValue("$opKind", (int)opKind.Value);
+            }
+            else
+            {
+                cmd.CommandText = """
+                    DELETE FROM PendingDeliveries
+                    WHERE TargetPeerId = $tid AND MessageId = $mid;
+                    """;
+            }
+
+            cmd.Parameters.AddWithValue("$tid", targetPeerId.ToString("D"));
+            cmd.Parameters.AddWithValue("$mid", messageId.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task RemovePendingDeliveryByOpIdAsync(Guid opId, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM PendingDeliveries WHERE OpId = $opId;";
+            cmd.Parameters.AddWithValue("$opId", opId.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task RemovePendingDeliveriesForConversationAsync(
+        Guid conversationId,
+        CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM PendingDeliveries WHERE ConversationId = $cid;";
+            cmd.Parameters.AddWithValue("$cid", conversationId.ToString("D"));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -645,6 +1097,21 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
 
                 CREATE INDEX IF NOT EXISTS IX_Messages_Conversation_Time
                     ON Messages (ConversationId, TimestampUtcMs);
+
+                CREATE TABLE IF NOT EXISTS PendingDeliveries (
+                    OpId TEXT PRIMARY KEY,
+                    TargetPeerId TEXT NOT NULL,
+                    ConversationId TEXT NOT NULL,
+                    MessageId TEXT NOT NULL,
+                    OpKind INTEGER NOT NULL,
+                    PacketType INTEGER NOT NULL,
+                    Payload BLOB NOT NULL,
+                    Version INTEGER NOT NULL DEFAULT 0,
+                    CreatedAtUtcMs INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS IX_PendingDeliveries_Target_Time
+                    ON PendingDeliveries (TargetPeerId, CreatedAtUtcMs);
                 """;
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
@@ -652,6 +1119,11 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
             await EnsureColumnAsync(conn, "Conversations", "Version", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
             await EnsureColumnAsync(conn, "Conversations", "AvatarColorHex", "TEXT NOT NULL DEFAULT '#CBA6F7'", ct).ConfigureAwait(false);
             await EnsureColumnAsync(conn, "Conversations", "IsJoined", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
+
+            await EnsureColumnAsync(conn, "Messages", "EditVersion", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(conn, "Messages", "EditedAtUtcMs", "INTEGER NULL", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(conn, "Messages", "IsDeleted", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(conn, "Messages", "DeletedAtUtcMs", "INTEGER NULL", ct).ConfigureAwait(false);
 
             _connection = conn;
             _initialized = true;
@@ -698,7 +1170,11 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
         IsOutgoing = reader.GetInt32(5) != 0,
         Text = reader.GetString(6),
         TimestampUtc = DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)),
-        DeliveryState = (MessageDeliveryState)reader.GetInt32(8)
+        DeliveryState = (MessageDeliveryState)reader.GetInt32(8),
+        EditVersion = reader.GetInt64(9),
+        EditedAtUtc = reader.IsDBNull(10) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(10)),
+        IsDeleted = reader.GetInt32(11) != 0,
+        DeletedAtUtc = reader.IsDBNull(12) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(12))
     };
 
     private int _disposeStarted;
