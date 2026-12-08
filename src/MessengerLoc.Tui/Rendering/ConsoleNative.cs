@@ -16,15 +16,19 @@ public sealed class ConsoleNative : IDisposable
     private const uint EnableVirtualTerminalProcessing = 0x0004;
 
     private const uint EnableMouseInput = 0x0010;
+    private const uint EnableWindowInput = 0x0008;
     private const uint EnableQuickEditMode = 0x0040;
     private const uint EnableExtendedFlags = 0x0080;
     private const uint EnableVirtualTerminalInput = 0x0200;
 
+    private readonly bool _canRestoreTreatControlC;
     private readonly bool _originalTreatControlCAsInput;
     private readonly IntPtr _stdInHandle;
     private readonly IntPtr _stdOutHandle;
     private readonly bool _hasOriginalInputMode;
     private readonly uint _originalInputMode;
+    private readonly bool _hasOriginalOutputMode;
+    private readonly uint _originalOutputMode;
     private readonly bool _hasOriginalFont;
     private readonly ConsoleFontInfoEx _originalFont;
     private bool _disposed;
@@ -72,9 +76,10 @@ public sealed class ConsoleNative : IDisposable
             _stdOutHandle = GetStdHandle(StdOutputHandle);
             if (_stdOutHandle != IntPtr.Zero &&
                 _stdOutHandle != new IntPtr(-1) &&
-                GetConsoleMode(_stdOutHandle, out var outMode))
+                GetConsoleMode(_stdOutHandle, out _originalOutputMode))
             {
-                SetConsoleMode(_stdOutHandle, outMode | EnableProcessedOutput | EnableVirtualTerminalProcessing);
+                _hasOriginalOutputMode = true;
+                SetConsoleMode(_stdOutHandle, _originalOutputMode | EnableProcessedOutput | EnableVirtualTerminalProcessing);
 
                 if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION")) &&
                     string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TERM_PROGRAM")) &&
@@ -91,14 +96,25 @@ public sealed class ConsoleNative : IDisposable
                 GetConsoleMode(_stdInHandle, out _originalInputMode))
             {
                 _hasOriginalInputMode = true;
-                var newInMode = (_originalInputMode | EnableMouseInput | EnableExtendedFlags)
+                var newInMode = (_originalInputMode | EnableMouseInput | EnableWindowInput | EnableExtendedFlags)
                     & ~(EnableQuickEditMode | EnableVirtualTerminalInput);
                 SetConsoleMode(_stdInHandle, newInMode);
             }
         }
 
-        _originalTreatControlCAsInput = Console.TreatControlCAsInput;
-        Console.TreatControlCAsInput = true;
+        if (!Console.IsInputRedirected)
+        {
+            try
+            {
+                _originalTreatControlCAsInput = Console.TreatControlCAsInput;
+                Console.TreatControlCAsInput = true;
+                _canRestoreTreatControlC = true;
+            }
+            catch
+            {
+                // Ignore if console handle does not support TreatControlCAsInput.
+            }
+        }
 
         // Enter alternate screen buffer, hide hardware cursor, enable SGR mouse on Unix/VT terminals, clear screen.
         Console.Write(OperatingSystem.IsWindows()
@@ -152,6 +168,11 @@ public sealed class ConsoleNative : IDisposable
             SetConsoleMode(_stdInHandle, _originalInputMode);
         }
 
+        if (_hasOriginalOutputMode)
+        {
+            SetConsoleMode(_stdOutHandle, _originalOutputMode);
+        }
+
         if (_hasOriginalFont)
         {
             var prev = _originalFont;
@@ -159,7 +180,17 @@ public sealed class ConsoleNative : IDisposable
             SetCurrentConsoleFontEx(_stdOutHandle, false, ref prev);
         }
 
-        Console.TreatControlCAsInput = _originalTreatControlCAsInput;
+        if (_canRestoreTreatControlC)
+        {
+            try
+            {
+                Console.TreatControlCAsInput = _originalTreatControlCAsInput;
+            }
+            catch
+            {
+                // Ignore restore errors on shutdown.
+            }
+        }
         Console.Write(OperatingSystem.IsWindows()
             ? "\x1b[0m\x1b[?25h\x1b[?1049l"
             : "\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");

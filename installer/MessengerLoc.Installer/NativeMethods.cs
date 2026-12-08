@@ -13,9 +13,9 @@ internal static unsafe class NativeMethods
     public const int TdfAllowDialogCancellation = 0x0008;
     public const int TdfPositionRelativeToWindow = 0x1000;
 
+    public static readonly IntPtr TdWarningIcon = new(unchecked((ushort)-1));
+    public static readonly IntPtr TdErrorIcon = new(unchecked((ushort)-2));
     public static readonly IntPtr TdInformationIcon = new(unchecked((ushort)-3));
-    public static readonly IntPtr TdWarningIcon = new(unchecked((ushort)-2));
-    public static readonly IntPtr TdErrorIcon = new(unchecked((ushort)-1));
     public static readonly IntPtr TdShieldIcon = new(unchecked((ushort)-4));
 
     private const uint ClsctxInprocServer = 0x1;
@@ -204,7 +204,7 @@ internal static unsafe class NativeMethods
         }
     }
 
-    public static void CreateShortcut(
+    public static bool CreateShortcut(
         string shortcutPath,
         string targetPath,
         string arguments,
@@ -226,7 +226,7 @@ internal static unsafe class NativeMethods
             if (CoCreateInstance(clsidShellLink, IntPtr.Zero, ClsctxInprocServer, iidShellLinkW, out pShellLink) < 0 ||
                 pShellLink == IntPtr.Zero)
             {
-                return;
+                return false;
             }
 
             var slVtbl = *(IntPtr**)pShellLink;
@@ -239,11 +239,11 @@ internal static unsafe class NativeMethods
             fixed (char* pShortcut = shortcutPath)
             {
                 // IShellLinkW slots: 7=SetDescription, 9=SetWorkingDirectory, 11=SetArguments, 17=SetIconLocation, 20=SetPath
-                ((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[20])(pShellLink, pTarget);
-                ((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[11])(pShellLink, pArgs);
-                ((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[9])(pShellLink, pWorkDir);
-                ((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[7])(pShellLink, pDesc);
-                ((delegate* unmanaged[Stdcall]<IntPtr, char*, int, int>)slVtbl[17])(pShellLink, pIcon, 0);
+                if (((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[20])(pShellLink, pTarget) < 0) return false;
+                if (((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[11])(pShellLink, pArgs) < 0) return false;
+                if (((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[9])(pShellLink, pWorkDir) < 0) return false;
+                if (((delegate* unmanaged[Stdcall]<IntPtr, char*, int>)slVtbl[7])(pShellLink, pDesc) < 0) return false;
+                if (((delegate* unmanaged[Stdcall]<IntPtr, char*, int, int>)slVtbl[17])(pShellLink, pIcon, 0) < 0) return false;
 
                 // IUnknown::QueryInterface (slot 0)
                 var qi = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)slVtbl[0];
@@ -251,9 +251,12 @@ internal static unsafe class NativeMethods
                 {
                     var pfVtbl = *(IntPtr**)pPersistFile;
                     // IPersistFile::Save (slot 6)
-                    ((delegate* unmanaged[Stdcall]<IntPtr, char*, int, int>)pfVtbl[6])(pPersistFile, pShortcut, 1);
+                    var saveHr = ((delegate* unmanaged[Stdcall]<IntPtr, char*, int, int>)pfVtbl[6])(pPersistFile, pShortcut, 1);
+                    return saveHr >= 0;
                 }
             }
+
+            return false;
         }
         finally
         {

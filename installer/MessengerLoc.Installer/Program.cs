@@ -43,6 +43,7 @@ internal static class Program
         {
             try
             {
+                InstallEngine.StopRunningApp();
                 InstallEngine.Install(createDesktopShortcut: !noDesktop);
                 return 0;
             }
@@ -96,9 +97,30 @@ internal static class Program
             return 0;
         }
 
+        if (InstallEngine.IsAppRunning())
+        {
+            var (closeChoice, _) = NativeMethods.ShowCommandDialog(
+                "MessengerLoc сейчас запущен",
+                "Закрыть запущенный MessengerLoc перед продолжением?",
+                "Для обновления файлов необходимо завершить работающий процесс MessengerLoc.",
+                [
+                    (CmdInstall, "Закрыть MessengerLoc и установить"),
+                    (CmdCancel, "Отмена")
+                ],
+                icon: NativeMethods.TdWarningIcon);
+
+            if (closeChoice != CmdInstall)
+            {
+                return 0;
+            }
+
+            InstallEngine.StopRunningApp();
+        }
+
+        bool wtConfigured;
         try
         {
-            InstallEngine.Install(createDesktopShortcut: createDesktop);
+            wtConfigured = InstallEngine.Install(createDesktopShortcut: createDesktop);
         }
         catch (Exception ex)
         {
@@ -114,7 +136,7 @@ internal static class Program
             "MessengerLoc установлен",
             "Установка успешно завершена!",
             $"MessengerLoc установлен в:\n{InstallEngine.InstallDirectory}\n\n" +
-            "Шрифт Cascadia Mono установлен, профиль Windows Terminal создан, команда «MessengerLoc» добавлена в PATH.",
+            "Шрифт Cascadia Mono установлен, консоль настроена, команда «MessengerLoc» добавлена в PATH.",
             [
                 (CmdLaunch, "Запустить MessengerLoc сейчас\nОткроет мессенджер в настроенном окне терминала"),
                 (CmdFinish, "Готово")
@@ -122,7 +144,7 @@ internal static class Program
 
         if (afterBtn == CmdLaunch)
         {
-            InstallEngine.LaunchApp();
+            InstallEngine.LaunchApp(useWindowsTerminalProfile: wtConfigured);
         }
 
         return 0;
@@ -150,13 +172,23 @@ internal static class Program
 
         try
         {
-            InstallEngine.Uninstall();
+            if (InstallEngine.IsAppRunning())
+            {
+                InstallEngine.StopRunningApp();
+            }
+
+            var needsSelfCleanup = InstallEngine.Uninstall();
             if (!silent)
             {
                 NativeMethods.ShowMessageDialog(
                     "MessengerLoc удалён",
                     "Удаление завершено",
                     "MessengerLoc и его ярлыки были успешно удалены.");
+            }
+
+            if (needsSelfCleanup)
+            {
+                InstallEngine.ScheduleSelfCleanup(InstallEngine.InstallDirectory);
             }
 
             return 0;

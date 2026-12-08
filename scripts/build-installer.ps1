@@ -10,7 +10,7 @@ Push-Location $repoRoot
 try {
     if (-not $SkipTests) {
         Write-Host "==> Running tests..." -ForegroundColor Cyan
-        dotnet test MessengerLoc.slnx --no-restore
+        dotnet test MessengerLoc.slnx
         if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
     }
 
@@ -80,6 +80,7 @@ try {
         -c Release `
         -r $Runtime `
         -p:PublishAot=true `
+        -p:AssemblyName=MessengerLoc-Setup-$Runtime `
         -p:PayloadFile=$payloadBin `
         -o $installerOutDir
     if ($LASTEXITCODE -ne 0) { throw "Installer NativeAOT publish failed." }

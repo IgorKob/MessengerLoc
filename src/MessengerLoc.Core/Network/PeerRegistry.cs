@@ -22,7 +22,8 @@ public sealed class PeerRegistry
 
     public PeerInfo UpsertFromBeacon(PeerBeacon beacon, IPAddress sourceIp, DateTimeOffset nowUtc)
     {
-        var endPoint = new IPEndPoint(sourceIp, beacon.TcpPort);
+        var port = Math.Clamp(beacon.TcpPort, 0, 65535);
+        var endPoint = new IPEndPoint(sourceIp, port);
         return _peers.AddOrUpdate(
             beacon.PeerId,
             _ => new PeerInfo
@@ -54,7 +55,7 @@ public sealed class PeerRegistry
 
     public PeerInfo UpsertFromHandshake(HandshakePayload handshake, IPAddress sourceIp, DateTimeOffset nowUtc)
     {
-        var port = handshake.ListeningPort > 0 ? handshake.ListeningPort : 0;
+        var port = handshake.ListeningPort is > 0 and <= 65535 ? handshake.ListeningPort : 0;
         return _peers.AddOrUpdate(
             handshake.PeerId,
             _ => new PeerInfo

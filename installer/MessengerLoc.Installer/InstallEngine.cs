@@ -33,25 +33,79 @@ internal static class InstallEngine
     public static bool HasEmbeddedPayload() =>
         Assembly.GetExecutingAssembly().GetManifestResourceInfo("MessengerLoc.Payload") is not null;
 
-    public static void Install(bool createDesktopShortcut)
+    public static bool IsAppRunning() => GetRunningAppProcesses().Count > 0;
+
+    public static void StopRunningApp()
+    {
+        foreach (var proc in GetRunningAppProcesses())
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(3000);
+                }
+            }
+            catch
+            {
+                // Best-effort process termination.
+            }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+    }
+
+    private static List<Process> GetRunningAppProcesses()
+    {
+        var result = new List<Process>();
+        var installFull = Path.GetFullPath(InstallDirectory).TrimEnd('\\') + '\\';
+        foreach (var proc in Process.GetProcessesByName("MessengerLoc"))
+        {
+            try
+            {
+                var path = proc.MainModule?.FileName;
+                if (path is null ||
+                    Path.GetFullPath(path).StartsWith(installFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(proc);
+                    continue;
+                }
+            }
+            catch
+            {
+                // Process running from this user might still match even if MainModule throws; ignore unrelated ones cleanly.
+            }
+
+            proc.Dispose();
+        }
+
+        return result;
+    }
+
+    public static bool Install(bool createDesktopShortcut)
     {
         var installDir = InstallDirectory;
         Directory.CreateDirectory(installDir);
 
-        var fontAlreadyExisted = File.Exists(Path.Combine(GetUserFontsDirectory(), FontFileName));
+        var ownsFont = ReadInstalledFontMarker() ||
+            !File.Exists(Path.Combine(GetUserFontsDirectory(), FontFileName));
         ExtractPayload(installDir);
         CopyUninstaller(installDir);
         RegisterUserFont();
-        ConfigureWindowsTerminalProfiles(InstalledExePath, removeOnly: false);
+        var wtConfigured = ConfigureWindowsTerminalProfiles(InstalledExePath, removeOnly: false);
         ConfigureLegacyConsoleFont(InstalledExePath);
         AddToUserPath(installDir);
-        CreateShortcuts(createDesktopShortcut, installDir);
-        RegisterUninstallEntry(installDir, installedFont: !fontAlreadyExisted);
+        CreateShortcuts(createDesktopShortcut, installDir, wtConfigured);
+        RegisterUninstallEntry(installDir, installedFont: ownsFont);
 
         NativeMethods.BroadcastEnvironmentChange();
+        return wtConfigured;
     }
 
-    public static void Uninstall()
+    public static bool Uninstall()
     {
         var installDir = InstallDirectory;
         var shouldRemoveFont = ReadInstalledFontMarker();
@@ -82,37 +136,24 @@ internal static class InstallEngine
                     continue;
                 }
 
-                try
-                {
-                    File.Delete(file);
-                }
-                catch
-                {
-                    // Ignore locked files; cleanup script below handles directory removal.
-                }
+                File.Delete(file);
             }
 
-            if (runningFromInstallDir)
+            if (!runningFromInstallDir)
             {
-                ScheduleSelfCleanup(installDir);
+                Directory.Delete(installDir, recursive: true);
+                return false;
             }
-            else
-            {
-                try
-                {
-                    Directory.Delete(installDir, recursive: true);
-                }
-                catch
-                {
-                    // Best-effort cleanup.
-                }
-            }
+
+            return true;
         }
+
+        return false;
     }
 
-    public static void LaunchApp()
+    public static void LaunchApp(bool useWindowsTerminalProfile = true)
     {
-        var wtPath = FindWindowsTerminalExe();
+        var wtPath = useWindowsTerminalProfile ? FindWindowsTerminalExe() : null;
         if (wtPath is not null)
         {
             Process.Start(new ProcessStartInfo
@@ -221,7 +262,13 @@ internal static class InstallEngine
         try
         {
             using var key = Registry.CurrentUser.CreateSubKey(FontsRegKey);
-            key?.SetValue(FontRegName, fontPath, RegistryValueKind.String);
+            var existing = key?.GetValue(FontRegName) as string;
+            if (string.IsNullOrWhiteSpace(existing) ||
+                string.Equals(existing, fontPath, StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(existing))
+            {
+                key?.SetValue(FontRegName, fontPath, RegistryValueKind.String);
+            }
         }
         catch
         {
@@ -247,10 +294,13 @@ internal static class InstallEngine
             var registered = key?.GetValue(FontRegName) as string;
             if (string.Equals(registered, fontPath, StringComparison.OrdinalIgnoreCase))
             {
-                key?.DeleteValue(FontRegName, throwOnMissingValue: false);
                 _ = NativeMethods.RemoveFontResource(fontPath);
                 NativeMethods.BroadcastFontChange();
                 File.Delete(fontPath);
+                if (!File.Exists(fontPath))
+                {
+                    key?.DeleteValue(FontRegName, throwOnMissingValue: false);
+                }
             }
         }
         catch
@@ -299,7 +349,7 @@ internal static class InstallEngine
     private static string GetExeConsoleSubKey(string exePath) =>
         @"Console\" + exePath.Replace('\\', '_');
 
-    private static void ConfigureWindowsTerminalProfiles(string exePath, bool removeOnly)
+    private static bool ConfigureWindowsTerminalProfiles(string exePath, bool removeOnly)
     {
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string[] candidates =
@@ -309,21 +359,27 @@ internal static class InstallEngine
             Path.Combine(localAppData, "Microsoft", "Windows Terminal", "settings.json")
         ];
 
+        var configuredAny = false;
         foreach (var path in candidates)
         {
             if (!File.Exists(path)) continue;
             try
             {
-                PatchWindowsTerminalSettings(path, exePath, removeOnly);
+                if (PatchWindowsTerminalSettings(path, exePath, removeOnly))
+                {
+                    configuredAny = true;
+                }
             }
             catch
             {
                 // Preserve user's settings.json if parsing/writing fails.
             }
         }
+
+        return configuredAny;
     }
 
-    private static void PatchWindowsTerminalSettings(string settingsPath, string exePath, bool removeOnly)
+    private static bool PatchWindowsTerminalSettings(string settingsPath, string exePath, bool removeOnly)
     {
         var raw = File.ReadAllBytes(settingsPath);
         using var doc = JsonDocument.Parse(raw, new JsonDocumentOptions
@@ -334,7 +390,7 @@ internal static class InstallEngine
 
         if (doc.RootElement.ValueKind != JsonValueKind.Object)
         {
-            return;
+            return false;
         }
 
         using var ms = new MemoryStream();
@@ -345,11 +401,19 @@ internal static class InstallEngine
 
             foreach (var prop in doc.RootElement.EnumerateObject())
             {
-                if (prop.NameEquals("profiles") && prop.Value.ValueKind == JsonValueKind.Object)
+                if (prop.NameEquals("profiles"))
                 {
-                    wroteProfiles = true;
-                    writer.WritePropertyName("profiles");
-                    WriteProfilesObject(writer, prop.Value, exePath, removeOnly);
+                    if (prop.Value.ValueKind == JsonValueKind.Object)
+                    {
+                        wroteProfiles = true;
+                        writer.WritePropertyName("profiles");
+                        WriteProfilesObject(writer, prop.Value, exePath, removeOnly);
+                    }
+                    else if (removeOnly)
+                    {
+                        prop.WriteTo(writer);
+                    }
+                    // Otherwise replace malformed/non-object profiles with valid profiles object below.
                 }
                 else
                 {
@@ -372,6 +436,7 @@ internal static class InstallEngine
         }
 
         File.WriteAllBytes(settingsPath, ms.ToArray());
+        return true;
     }
 
     private static void WriteProfilesObject(Utf8JsonWriter writer, JsonElement profilesObj, string exePath, bool removeOnly)
@@ -381,27 +446,34 @@ internal static class InstallEngine
 
         foreach (var prop in profilesObj.EnumerateObject())
         {
-            if (prop.NameEquals("list") && prop.Value.ValueKind == JsonValueKind.Array)
+            if (prop.NameEquals("list"))
             {
-                wroteList = true;
-                writer.WritePropertyName("list");
-                writer.WriteStartArray();
-                foreach (var item in prop.Value.EnumerateArray())
+                if (prop.Value.ValueKind == JsonValueKind.Array)
                 {
-                    if (IsMessengerLocProfile(item))
+                    wroteList = true;
+                    writer.WritePropertyName("list");
+                    writer.WriteStartArray();
+                    foreach (var item in prop.Value.EnumerateArray())
                     {
-                        continue;
+                        if (IsMessengerLocProfile(item))
+                        {
+                            continue;
+                        }
+
+                        item.WriteTo(writer);
                     }
 
-                    item.WriteTo(writer);
-                }
+                    if (!removeOnly)
+                    {
+                        WriteMessengerLocProfile(writer, exePath);
+                    }
 
-                if (!removeOnly)
+                    writer.WriteEndArray();
+                }
+                else if (removeOnly)
                 {
-                    WriteMessengerLocProfile(writer, exePath);
+                    prop.WriteTo(writer);
                 }
-
-                writer.WriteEndArray();
             }
             else
             {
@@ -466,9 +538,10 @@ internal static class InstallEngine
         using var key = Registry.CurrentUser.CreateSubKey(EnvRegKey);
         if (key is null) return;
 
+        var normalizedInstallDir = installDir.TrimEnd('\\');
         var current = key.GetValue("Path", string.Empty, RegistryValueOptions.DoNotExpandEnvironmentNames) as string ?? string.Empty;
         var parts = current.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
-        if (parts.Any(p => string.Equals(p.TrimEnd('\\'), installDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
+        if (parts.Any(p => string.Equals(Environment.ExpandEnvironmentVariables(p).TrimEnd('\\'), normalizedInstallDir, StringComparison.OrdinalIgnoreCase)))
         {
             return;
         }
@@ -482,18 +555,26 @@ internal static class InstallEngine
         using var key = Registry.CurrentUser.OpenSubKey(EnvRegKey, writable: true);
         if (key is null) return;
 
+        var normalizedInstallDir = installDir.TrimEnd('\\');
         var current = key.GetValue("Path", string.Empty, RegistryValueOptions.DoNotExpandEnvironmentNames) as string ?? string.Empty;
         var filtered = current
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(p => !string.Equals(p.TrimEnd('\\'), installDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            .Where(p => !string.Equals(Environment.ExpandEnvironmentVariables(p).TrimEnd('\\'), normalizedInstallDir, StringComparison.OrdinalIgnoreCase))
             .ToArray();
 
-        key.SetValue("Path", string.Join(';', filtered), RegistryValueKind.ExpandString);
+        if (filtered.Length == 0)
+        {
+            key.DeleteValue("Path", throwOnMissingValue: false);
+        }
+        else
+        {
+            key.SetValue("Path", string.Join(';', filtered), RegistryValueKind.ExpandString);
+        }
     }
 
-    private static void CreateShortcuts(bool createDesktopShortcut, string installDir)
+    private static void CreateShortcuts(bool createDesktopShortcut, string installDir, bool useWtProfile)
     {
-        var wtPath = FindWindowsTerminalExe();
+        var wtPath = useWtProfile ? FindWindowsTerminalExe() : null;
         var target = wtPath ?? InstalledExePath;
         var args = wtPath is not null ? "new-tab -p \"MessengerLoc\"" : string.Empty;
         var workDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -607,7 +688,7 @@ internal static class InstallEngine
         }
     }
 
-    private static void ScheduleSelfCleanup(string installDir)
+    public static void ScheduleSelfCleanup(string installDir)
     {
         try
         {
@@ -615,7 +696,7 @@ internal static class InstallEngine
             Process.Start(new ProcessStartInfo
             {
                 FileName = "cmd.exe",
-                Arguments = $"/c ping -n 2 127.0.0.1 >nul & rd /s /q \"{safeDir}\"",
+                Arguments = $"/c for /l %i in (1,1,15) do (rd /s /q \"{safeDir}\" >nul 2>nul & if not exist \"{safeDir}\" exit 0 & ping -n 2 127.0.0.1 >nul)",
                 CreateNoWindow = true,
                 UseShellExecute = false
             });

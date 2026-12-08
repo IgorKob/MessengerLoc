@@ -53,7 +53,8 @@ public sealed class InMemoryMessageStore : IMessageStore
             if (idx >= 0)
             {
                 var current = list[idx];
-                if ((int)newState > (int)current.DeliveryState || newState == MessageDeliveryState.Failed)
+                if (((int)newState > (int)current.DeliveryState && current.DeliveryState != MessageDeliveryState.Failed) ||
+                    (current.DeliveryState == MessageDeliveryState.Sending && newState == MessageDeliveryState.Failed))
                 {
                     list[idx] = current with { DeliveryState = newState };
                 }

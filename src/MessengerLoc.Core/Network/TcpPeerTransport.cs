@@ -19,7 +19,9 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
     private readonly ConcurrentDictionary<Guid, PeerConnection> _connections = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _connectLocks = new();
+    private readonly ConcurrentDictionary<PeerConnection, byte> _retiredConnections = new();
     private readonly CancellationTokenSource _cts = new();
+    private int _disposed;
 
     private TcpListener? _listener;
     private Task? _acceptTask;
@@ -73,10 +75,17 @@ public sealed class TcpPeerTransport : IAsyncDisposable
             await conn.SendAsync(packetType, payload, cancellationToken).ConfigureAwait(false);
             return true;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
-            RemoveConnection(peer.PeerId, conn);
-            await conn.DisposeAsync().ConfigureAwait(false);
+            if (!conn.IsRetiring)
+            {
+                RemoveConnection(peer.PeerId, conn);
+                await conn.DisposeAsync().ConfigureAwait(false);
+            }
 
             _onLog?.Invoke($"TCP send failed to {peer.DisplayName}: {ex.Message}. Retrying once...");
             var retryConn = await GetOrConnectAsync(peer, cancellationToken).ConfigureAwait(false);
@@ -90,10 +99,18 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 await retryConn.SendAsync(packetType, payload, cancellationToken).ConfigureAwait(false);
                 return true;
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch
             {
-                RemoveConnection(peer.PeerId, retryConn);
-                await retryConn.DisposeAsync().ConfigureAwait(false);
+                if (!retryConn.IsRetiring)
+                {
+                    RemoveConnection(peer.PeerId, retryConn);
+                    await retryConn.DisposeAsync().ConfigureAwait(false);
+                }
+
                 return false;
             }
         }
@@ -111,10 +128,17 @@ public sealed class TcpPeerTransport : IAsyncDisposable
             {
                 await conn.SendAsync(packetType, payload, cancellationToken).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Best-effort broadcast timed out for caller token; keep healthy connection alive.
+            }
             catch
             {
-                RemoveConnection(peerId, conn);
-                await conn.DisposeAsync().ConfigureAwait(false);
+                if (!conn.IsRetiring)
+                {
+                    RemoveConnection(peerId, conn);
+                    await conn.DisposeAsync().ConfigureAwait(false);
+                }
             }
         });
 
@@ -135,6 +159,7 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
         var gate = _connectLocks.GetOrAdd(peer.PeerId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct).ConfigureAwait(false);
+        TcpClient? client = null;
         try
         {
             if (_connections.TryGetValue(peer.PeerId, out existing) && existing.IsConnected)
@@ -142,7 +167,12 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 return existing;
             }
 
-            var client = new TcpClient();
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return null;
+            }
+
+            client = new TcpClient();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
 
@@ -160,22 +190,25 @@ public sealed class TcpPeerTransport : IAsyncDisposable
             var replyFrame = await FrameCodec.ReadFrameAsync(stream, timeoutCts.Token).ConfigureAwait(false);
             if (replyFrame is null || replyFrame.Value.Type != PacketType.Handshake)
             {
-                client.Dispose();
                 return null;
             }
 
             var remoteHandshake = WireJson.Deserialize<HandshakePayload>(replyFrame.Value.Payload);
-            if (remoteHandshake is null || remoteHandshake.PeerId == Guid.Empty)
+            if (remoteHandshake is null ||
+                remoteHandshake.PeerId == Guid.Empty ||
+                remoteHandshake.PeerId != peer.PeerId ||
+                remoteHandshake.PeerId == localHandshake.PeerId)
             {
-                client.Dispose();
                 return null;
             }
 
             _onHandshake(remoteHandshake, peer.EndPoint.Address);
 
+            var ownedClient = client;
+            client = null;
             var conn = new PeerConnection(
                 remoteHandshake.PeerId,
-                client,
+                ownedClient,
                 stream,
                 isInitiator: true,
                 _onFrameReceived,
@@ -187,7 +220,11 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 await conn.DisposeAsync().ConfigureAwait(false);
             }
 
-            return active;
+            return Volatile.Read(ref _disposed) != 0 ? null : active;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -196,6 +233,7 @@ public sealed class TcpPeerTransport : IAsyncDisposable
         }
         finally
         {
+            client?.Dispose();
             gate.Release();
         }
     }
@@ -212,7 +250,21 @@ public sealed class TcpPeerTransport : IAsyncDisposable
             try
             {
                 var client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-                _ = Task.Run(() => HandleIncomingClientAsync(client, ct), ct);
+                if (ct.IsCancellationRequested)
+                {
+                    client.Dispose();
+                    break;
+                }
+
+                try
+                {
+                    _ = Task.Run(() => HandleIncomingClientAsync(client, ct), ct);
+                }
+                catch
+                {
+                    client.Dispose();
+                    throw;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -252,6 +304,12 @@ public sealed class TcpPeerTransport : IAsyncDisposable
             }
 
             var localHandshake = _handshakeFactory();
+            if (remoteHandshake.PeerId == localHandshake.PeerId)
+            {
+                client.Dispose();
+                return;
+            }
+
             await FrameCodec.WriteFrameAsync(
                 stream,
                 PacketType.Handshake,
@@ -292,6 +350,11 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
         while (true)
         {
+            if (Volatile.Read(ref _disposed) != 0 || _cts.IsCancellationRequested)
+            {
+                return candidate;
+            }
+
             if (!_connections.TryGetValue(remotePeerId, out var existing) || !existing.IsConnected)
             {
                 if (_connections.TryAdd(remotePeerId, candidate) ||
@@ -302,7 +365,7 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                         _ = existing.DisposeAsync();
                     }
 
-                    candidate.StartReadLoop(_cts.Token);
+                    StartReadLoopIfActive(candidate);
                     return candidate;
                 }
 
@@ -325,11 +388,47 @@ public sealed class TcpPeerTransport : IAsyncDisposable
             // Replace older/losing connection; let any in-flight inbound frames drain before disposing.
             if (_connections.TryUpdate(remotePeerId, candidate, existing))
             {
-                _ = existing.RetireAndDrainAsync();
-                candidate.StartReadLoop(_cts.Token);
+                RetireConnection(existing);
+                StartReadLoopIfActive(candidate);
                 return candidate;
             }
         }
+    }
+
+    private void StartReadLoopIfActive(PeerConnection conn)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || _cts.IsCancellationRequested)
+        {
+            RemoveConnection(conn.RemotePeerId, conn);
+            _ = conn.DisposeAsync();
+            return;
+        }
+
+        try
+        {
+            conn.StartReadLoop(_cts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            RemoveConnection(conn.RemotePeerId, conn);
+            _ = conn.DisposeAsync();
+        }
+    }
+
+    private void RetireConnection(PeerConnection existing)
+    {
+        _retiredConnections.TryAdd(existing, 0);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await existing.RetireAndDrainAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _retiredConnections.TryRemove(existing, out _);
+            }
+        });
     }
 
     private void RemoveConnection(Guid peerId, PeerConnection conn)
@@ -347,7 +446,7 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_cts.IsCancellationRequested)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
@@ -369,6 +468,13 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
         _connections.Clear();
 
+        foreach (var (retired, _) in _retiredConnections)
+        {
+            await retired.DisposeAsync().ConfigureAwait(false);
+        }
+
+        _retiredConnections.Clear();
+
         if (_acceptTask is not null)
         {
             await Task.WhenAny(_acceptTask, Task.Delay(400)).ConfigureAwait(false);
@@ -389,9 +495,12 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
         private Task? _readTask;
         private int _disposed;
+        private int _retiring;
 
+        public Guid RemotePeerId => _remotePeerId;
         public bool IsInitiator { get; }
-        public bool IsConnected => Volatile.Read(ref _disposed) == 0 && _client.Connected;
+        public bool IsRetiring => Volatile.Read(ref _retiring) != 0;
+        public bool IsConnected => Volatile.Read(ref _disposed) == 0 && !IsRetiring && _client.Connected;
 
         public PeerConnection(
             Guid remotePeerId,
@@ -417,14 +526,31 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
         public async Task SendAsync(PacketType type, byte[] payload, CancellationToken ct)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                throw new ObjectDisposedException(nameof(PeerConnection));
+            }
+
             await _writeLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    throw new ObjectDisposedException(nameof(PeerConnection));
+                }
+
                 await FrameCodec.WriteFrameAsync(_stream, type, payload, ct).ConfigureAwait(false);
             }
             finally
             {
-                _writeLock.Release();
+                try
+                {
+                    _writeLock.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Disposed concurrently.
+                }
             }
         }
 
@@ -454,7 +580,18 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                             continue;
                         }
 
-                        await _onFrameReceived(_remotePeerId, frame.Value).ConfigureAwait(false);
+                        try
+                        {
+                            await _onFrameReceived(_remotePeerId, frame.Value).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch
+                        {
+                            // Ignore malformed payload or handler errors without dropping a healthy connection.
+                        }
                     }
                 }
                 catch
@@ -470,7 +607,7 @@ public sealed class TcpPeerTransport : IAsyncDisposable
 
         public async Task RetireAndDrainAsync()
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Interlocked.Exchange(ref _retiring, 1) != 0 || Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }
@@ -487,7 +624,14 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 }
                 finally
                 {
-                    _writeLock.Release();
+                    try
+                    {
+                        _writeLock.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Disposed concurrently.
+                    }
                 }
             }
             catch
@@ -525,7 +669,6 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 await Task.WhenAny(_readTask, Task.Delay(250)).ConfigureAwait(false);
             }
 
-            _writeLock.Dispose();
             _localCts.Dispose();
         }
     }
