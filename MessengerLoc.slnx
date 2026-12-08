@@ -1,7 +1,6 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/MessengerLoc.Core/MessengerLoc.Core.csproj" />
-    <Project Path="src/MessengerLoc.Gui/MessengerLoc.Gui.csproj" />
     <Project Path="src/MessengerLoc.Tui/MessengerLoc.Tui.csproj" />
   </Folder>
   <Folder Name="/tests/">
