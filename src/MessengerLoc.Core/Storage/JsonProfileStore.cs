@@ -1,16 +1,17 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using MessengerLoc.Core.Models;
 
 namespace MessengerLoc.Core.Storage;
 
+[JsonSourceGenerationOptions(
+    WriteIndented = true,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(UserProfile))]
+internal sealed partial class ProfileJsonContext : JsonSerializerContext;
+
 public sealed class JsonProfileStore : IProfileStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
     private readonly string _directory;
 
     public JsonProfileStore(string? baseDirectory = null)
@@ -31,7 +32,10 @@ public sealed class JsonProfileStore : IProfileStore
             try
             {
                 await using var stream = File.OpenRead(path);
-                var loaded = await JsonSerializer.DeserializeAsync<UserProfile>(stream, JsonOptions, cancellationToken)
+                var loaded = await JsonSerializer.DeserializeAsync(
+                        stream,
+                        ProfileJsonContext.Default.UserProfile,
+                        cancellationToken)
                     .ConfigureAwait(false);
                 if (loaded is not null)
                 {
@@ -84,7 +88,12 @@ public sealed class JsonProfileStore : IProfileStore
         Directory.CreateDirectory(_directory);
         var path = GetPath(slot);
         await using var stream = File.Create(path);
-        await JsonSerializer.SerializeAsync(stream, profile, JsonOptions, cancellationToken).ConfigureAwait(false);
+        await JsonSerializer.SerializeAsync(
+                stream,
+                profile,
+                ProfileJsonContext.Default.UserProfile,
+                cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private string GetPath(string slot) => Path.Combine(_directory, $"profile_{slot}.json");

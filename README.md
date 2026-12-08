@@ -11,7 +11,19 @@ Serverless peer-to-peer мессенджер для локальной сети 
 - Индикатор «печатает...» и статусы доставки сообщений (`○` → `✓` → `✓✓` доставлено / `✓✓` прочитано).
 - Полная поддержка мыши и клавиатуры в TUI.
 
-## Запуск
+- Автоматический выбор набора символов (`--glyphs auto|rich|compat|ascii`, `--compat`, `--ascii`) для идеального отображения как в современных терминалах, так и в старом `conhost.exe`.
+- Готовая сборка под **NativeAOT** (`MessengerLoc.exe`) и одиночный Windows-установщик (`MessengerLoc-Setup-win-x64.exe`) со встроенным шрифтом `Cascadia Mono`, профилем Windows Terminal, добавлением в `PATH` и удалением через Windows.
+
+## Сборка и установщик (Windows)
+
+```pwsh
+# Запуск тестов, публикация NativeAOT TUI и сборка одиночного установщика:
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
+```
+
+Готовый установщик появится в `artifacts/MessengerLoc-Setup-win-x64.exe` (поддерживает и тихий режим `--silent` / `--uninstall`).
+
+## Запуск из исходников
 
 Сборка и тесты:
 ```pwsh

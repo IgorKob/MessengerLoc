@@ -56,9 +56,8 @@ public sealed class TuiApp : IAsyncDisposable
 
     private sealed record HitTarget(Rect Bounds, Func<MouseAction, Task> Handler);
 
-    private static readonly char[] SpinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-
     private readonly MessengerNode _node;
+    private readonly GlyphSet _glyphs;
     private readonly CellBuffer _buffer = new();
     private readonly InputReader _input = new();
     private readonly List<HitTarget> _hitTargets = [];
@@ -106,9 +105,11 @@ public sealed class TuiApp : IAsyncDisposable
     private int _spinnerTick;
     private bool _dirty = true;
 
-    public TuiApp(MessengerNode node)
+    public TuiApp(MessengerNode node, GlyphMode glyphMode = GlyphMode.Auto)
     {
         _node = node;
+        _glyphs = GlyphSet.Resolve(glyphMode);
+        DrawingPrimitives.Glyphs = _glyphs;
         SubscribeToNode();
     }
 
@@ -166,7 +167,7 @@ public sealed class TuiApp : IAsyncDisposable
                     _allGroups.Any(g => g.TypingMembers.Count > 0) ||
                     _activeMessages.Any(m => m.DeliveryState == MessageDeliveryState.Sending))
                 {
-                    _spinnerTick = (_spinnerTick + 1) % SpinnerFrames.Length;
+                    _spinnerTick = (_spinnerTick + 1) % _glyphs.SpinnerFrames.Length;
                     _dirty = true;
                 }
             }
@@ -344,7 +345,7 @@ public sealed class TuiApp : IAsyncDisposable
                 RgbColor subColor;
                 if (isTyping)
                 {
-                    subline = $"{SpinnerFrames[_spinnerTick]} {string.Join(", ", group.TypingMembers)}...";
+                    subline = $"{_glyphs.SpinnerFrames[_spinnerTick % _glyphs.SpinnerFrames.Length]} {string.Join(", ", group.TypingMembers)}...";
                     subColor = Theme.Accent;
                 }
                 else if (!string.IsNullOrWhiteSpace(group.LastMessagePreview))
@@ -392,7 +393,7 @@ public sealed class TuiApp : IAsyncDisposable
                 RgbColor subColor;
                 if (peer.IsTyping)
                 {
-                    subline = $"{SpinnerFrames[_spinnerTick]} печатает...";
+                    subline = $"{_glyphs.SpinnerFrames[_spinnerTick % _glyphs.SpinnerFrames.Length]} печатает...";
                     subColor = Theme.Accent;
                 }
                 else if (!string.IsNullOrWhiteSpace(peer.LastMessagePreview))
@@ -951,7 +952,7 @@ public sealed class TuiApp : IAsyncDisposable
         var status = _modalStatus;
         var statusText = _modalStatusText;
         _focus = _focusBeforeModal;
-        ShowToast("Профиль обновлён", $"{name} · {status}", Theme.Online);
+        ShowToast("Профиль обновлён", $"{name} {_glyphs.MiddleDot} {status}", Theme.Online);
 
         RunBackground(() => _node.UpdateProfileAsync(name, status, statusText, _cts.Token), "Ошибка профиля");
     }
@@ -1028,17 +1029,17 @@ public sealed class TuiApp : IAsyncDisposable
 
         for (var x = 0; x < width; x++)
         {
-            _buffer.SetCell(x, 2, '─', Theme.BorderIdle, Theme.BgHeader);
+            _buffer.SetCell(x, 2, _glyphs.BoxHorizontal, Theme.BorderIdle, Theme.BgHeader);
         }
 
-        DrawingPrimitives.DrawText(_buffer, 2, 1, "◈", Theme.Accent, Theme.BgHeader, 1, CellStyle.Bold);
+        DrawingPrimitives.DrawText(_buffer, 2, 1, _glyphs.Diamond.ToString(), Theme.Accent, Theme.BgHeader, 1, CellStyle.Bold);
         DrawingPrimitives.DrawText(_buffer, 4, 1, "MessengerLoc", Theme.TextPrimary, Theme.BgHeader, 16, CellStyle.Bold);
         DrawingPrimitives.DrawBadge(_buffer, 17, 1, "LAN P2P", Theme.Mauve, Theme.BgSurface);
 
         var profile = _node.Profile;
         var (statusIcon, statusColor, statusName) = GetStatusStyle(profile.Status);
         var onlineCount = _allPeers.Count(p => p.Status != PeerStatus.Offline);
-        var rightInfo = $"{statusIcon} {profile.DisplayName} ({statusName})  ·  {_node.LocalAddress}:{_node.ListeningPort}  ·  Online: {onlineCount}";
+        var rightInfo = $"{statusIcon} {profile.DisplayName} ({statusName})  {_glyphs.MiddleDot}  {_node.LocalAddress}:{_node.ListeningPort}  {_glyphs.MiddleDot}  Online: {onlineCount}";
 
         var startX = Math.Max(28, width - rightInfo.Length - 2);
         var profileLabel = $"{profile.DisplayName} ({statusName})";
@@ -1054,7 +1055,7 @@ public sealed class TuiApp : IAsyncDisposable
         var suffixOffset = startX + 2 + profileLabel.Length;
         if (suffixOffset + 4 < width)
         {
-            var netPart = $"  ·  {_node.LocalAddress}:{_node.ListeningPort}  ·  Online: {onlineCount}";
+            var netPart = $"  {_glyphs.MiddleDot}  {_node.LocalAddress}:{_node.ListeningPort}  {_glyphs.MiddleDot}  Online: {onlineCount}";
             DrawingPrimitives.DrawText(_buffer, suffixOffset, 1, netPart, Theme.TextMuted, Theme.BgHeader, width - suffixOffset - 1);
         }
     }
@@ -1091,7 +1092,7 @@ public sealed class TuiApp : IAsyncDisposable
         var filterDisplay = filterPlaceholder ? "/ Поиск чатов..." : $"/ {_filterText}";
         if (_focus == FocusArea.Filter)
         {
-            filterDisplay += "▌";
+            filterDisplay += _glyphs.Cursor;
         }
 
         DrawingPrimitives.DrawText(
@@ -1172,8 +1173,8 @@ public sealed class TuiApp : IAsyncDisposable
 
             if (isSelected)
             {
-                _buffer.SetCell(x + 1, cardY, '┃', Theme.Accent, cardBg, CellStyle.Bold);
-                _buffer.SetCell(x + 1, cardY + 1, '┃', Theme.Accent, cardBg, CellStyle.Bold);
+                _buffer.SetCell(x + 1, cardY, _glyphs.HeavyVertical, Theme.Accent, cardBg, CellStyle.Bold);
+                _buffer.SetCell(x + 1, cardY + 1, _glyphs.HeavyVertical, Theme.Accent, cardBg, CellStyle.Bold);
             }
 
             var avatarBg = RgbColor.FromHex(entry.AvatarColorHex, Theme.Accent);
@@ -1202,7 +1203,7 @@ public sealed class TuiApp : IAsyncDisposable
 
             if (entry.Kind == ConversationKind.Group)
             {
-                var icon = entry.Group?.Kind == GroupKind.PublicRoom ? '#' : '◈';
+                var icon = entry.Group?.Kind == GroupKind.PublicRoom ? '#' : _glyphs.Diamond;
                 DrawingPrimitives.DrawText(_buffer, x + 7, cardY + 1, icon.ToString(), entry.TagColor, cardBg, 1, CellStyle.Bold);
             }
             else if (entry.Peer is not null)
@@ -1217,7 +1218,7 @@ public sealed class TuiApp : IAsyncDisposable
             {
                 for (var dx = 2; dx < innerW; dx++)
                 {
-                    _buffer.SetCell(x + dx, cardY + 2, '·', Theme.TextDim, Theme.BgPanel);
+                    _buffer.SetCell(x + dx, cardY + 2, _glyphs.MiddleDot, Theme.TextDim, Theme.BgPanel);
                 }
             }
         }
@@ -1299,7 +1300,7 @@ public sealed class TuiApp : IAsyncDisposable
             DrawingPrimitives.DrawBadge(_buffer, x + 2, y + 1, UserProfile.GetInitials(peer.DisplayName), Theme.TextDark, avatarBg);
             DrawingPrimitives.DrawText(_buffer, x + 7, y + 1, peer.DisplayName, Theme.TextPrimary, Theme.BgPanel, 24, CellStyle.Bold);
 
-            var statusSegment = $" {dot} {(string.IsNullOrWhiteSpace(peer.StatusText) ? statusText : $"{statusText} · {peer.StatusText}")}";
+            var statusSegment = $" {dot} {(string.IsNullOrWhiteSpace(peer.StatusText) ? statusText : $"{statusText} {_glyphs.MiddleDot} {peer.StatusText}")}";
             var nameEnd = x + 7 + Math.Min(24, peer.DisplayName.Length);
             DrawingPrimitives.DrawText(_buffer, nameEnd, y + 1, statusSegment, dotColor, Theme.BgPanel, Math.Max(0, width - (nameEnd - x) - 24));
 
@@ -1322,11 +1323,11 @@ public sealed class TuiApp : IAsyncDisposable
         {
             var who = string.Join(", ", group.TypingMembers);
             var suffix = group.TypingMembers.Count == 1 ? "печатает..." : "печатают...";
-            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, $"{SpinnerFrames[_spinnerTick]} {who} {suffix}", Theme.Accent, Theme.BgBase, width - 4, CellStyle.Italic);
+            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, $"{_glyphs.SpinnerFrames[_spinnerTick % _glyphs.SpinnerFrames.Length]} {who} {suffix}", Theme.Accent, Theme.BgBase, width - 4, CellStyle.Italic);
         }
         else if (peer is not null && peer.IsTyping)
         {
-            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, $"{SpinnerFrames[_spinnerTick]} {peer.DisplayName} печатает...", Theme.Accent, Theme.BgBase, width - 4, CellStyle.Italic);
+            DrawingPrimitives.DrawText(_buffer, x + 2, typingY, $"{_glyphs.SpinnerFrames[_spinnerTick % _glyphs.SpinnerFrames.Length]} {peer.DisplayName} печатает...", Theme.Accent, Theme.BgBase, width - 4, CellStyle.Italic);
         }
 
         // Composer box
@@ -1349,7 +1350,7 @@ public sealed class TuiApp : IAsyncDisposable
             return Task.CompletedTask;
         });
 
-        const string sendBtnLabel = "Send ▸";
+        var sendBtnLabel = $"Send {_glyphs.SendArrow}";
         var sendBtnW = sendBtnLabel.Length + 2;
         var sendBtnX = x + width - sendBtnW - 2;
         var hasDraft = _composer.Length > 0;
@@ -1438,7 +1439,7 @@ public sealed class TuiApp : IAsyncDisposable
                     : $" {dateOnly:dd.MM.yyyy} ";
                 renderedLines.Add(rowY =>
                 {
-                    var line = new string('─', Math.Max(4, (contentW - label.Length) / 2));
+                    var line = new string(_glyphs.BoxHorizontal, Math.Max(4, (contentW - label.Length) / 2));
                     var full = $"{line}{label}{line}";
                     var start = x + 2 + Math.Max(0, (contentW - full.Length) / 2);
                     DrawingPrimitives.DrawText(_buffer, start, rowY, full, Theme.TextDim, Theme.BgBase, contentW);
@@ -1469,9 +1470,9 @@ public sealed class TuiApp : IAsyncDisposable
 
             renderedLines.Add(rowY =>
             {
-                _buffer.SetCell(bubbleX, rowY, '╭', border, Theme.BgBase);
-                for (var i = 1; i < bubbleW - 1; i++) _buffer.SetCell(bubbleX + i, rowY, '─', border, Theme.BgBase);
-                _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '╮', border, Theme.BgBase);
+                _buffer.SetCell(bubbleX, rowY, _glyphs.BoxTopLeft, border, Theme.BgBase);
+                for (var i = 1; i < bubbleW - 1; i++) _buffer.SetCell(bubbleX + i, rowY, _glyphs.BoxHorizontal, border, Theme.BgBase);
+                _buffer.SetCell(bubbleX + bubbleW - 1, rowY, _glyphs.BoxTopRight, border, Theme.BgBase);
             });
 
             if (showSenderHeader)
@@ -1479,10 +1480,10 @@ public sealed class TuiApp : IAsyncDisposable
                 var senderColor = RgbColor.FromHex(UserProfile.PickAvatarColor(msg.SenderId), Theme.Accent);
                 renderedLines.Add(rowY =>
                 {
-                    _buffer.SetCell(bubbleX, rowY, '│', border, fill);
+                    _buffer.SetCell(bubbleX, rowY, _glyphs.BoxVertical, border, fill);
                     DrawingPrimitives.FillRect(_buffer, bubbleX + 1, rowY, bubbleW - 2, 1, fill);
                     DrawingPrimitives.DrawText(_buffer, bubbleX + 2, rowY, senderLabel, senderColor, fill, bubbleW - 4, CellStyle.Bold);
-                    _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '│', border, fill);
+                    _buffer.SetCell(bubbleX + bubbleW - 1, rowY, _glyphs.BoxVertical, border, fill);
                 });
             }
 
@@ -1491,18 +1492,18 @@ public sealed class TuiApp : IAsyncDisposable
                 var captured = line;
                 renderedLines.Add(rowY =>
                 {
-                    _buffer.SetCell(bubbleX, rowY, '│', border, fill);
+                    _buffer.SetCell(bubbleX, rowY, _glyphs.BoxVertical, border, fill);
                     DrawingPrimitives.FillRect(_buffer, bubbleX + 1, rowY, bubbleW - 2, 1, fill);
                     DrawingPrimitives.DrawText(_buffer, bubbleX + 2, rowY, captured, Theme.TextPrimary, fill, bubbleW - 4);
-                    _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '│', border, fill);
+                    _buffer.SetCell(bubbleX + bubbleW - 1, rowY, _glyphs.BoxVertical, border, fill);
                 });
             }
 
             renderedLines.Add(rowY =>
             {
-                _buffer.SetCell(bubbleX, rowY, '╰', border, Theme.BgBase);
-                for (var i = 1; i < bubbleW - 1; i++) _buffer.SetCell(bubbleX + i, rowY, '─', border, Theme.BgBase);
-                _buffer.SetCell(bubbleX + bubbleW - 1, rowY, '╯', border, Theme.BgBase);
+                _buffer.SetCell(bubbleX, rowY, _glyphs.BoxBottomLeft, border, Theme.BgBase);
+                for (var i = 1; i < bubbleW - 1; i++) _buffer.SetCell(bubbleX + i, rowY, _glyphs.BoxHorizontal, border, Theme.BgBase);
+                _buffer.SetCell(bubbleX + bubbleW - 1, rowY, _glyphs.BoxBottomRight, border, Theme.BgBase);
 
                 var metaX = bubbleX + bubbleW - metaStr.Length - 2;
                 DrawingPrimitives.DrawText(_buffer, metaX, rowY, timeStr, Theme.TextMuted, Theme.BgBase, timeStr.Length);
@@ -1532,7 +1533,7 @@ public sealed class TuiApp : IAsyncDisposable
             var thumbPos = (int)((1.0 - (double)_chatScrollFromBottom / maxScroll) * (visibleRows - 1));
             for (var sy = 0; sy < visibleRows; sy++)
             {
-                var ch = sy == thumbPos ? '┃' : '│';
+                var ch = sy == thumbPos ? _glyphs.ScrollbarThumb : _glyphs.ScrollbarTrack;
                 var col = sy == thumbPos ? Theme.Accent : Theme.TextDim;
                 _buffer.SetCell(x + width - 1, y + 1 + sy, ch, col, Theme.BgBase);
             }
@@ -1545,7 +1546,7 @@ public sealed class TuiApp : IAsyncDisposable
 
         string[] logo =
         [
-            "  ◈  M E S S E N G E R   L O C  ",
+            $"  {_glyphs.Diamond}  M E S S E N G E R   L O C  ",
             "   Peer-to-Peer LAN Messenger   "
         ];
 
@@ -1559,10 +1560,10 @@ public sealed class TuiApp : IAsyncDisposable
         var online = _allPeers.Count(p => p.Status != PeerStatus.Offline);
         string[] tips =
         [
-            $"Узел: {_node.LocalAddress}:{_node.ListeningPort}  ·  Онлайн: {online}  ·  Групп: {_allGroups.Count}  ·  LAN-комнат: {_publicRooms.Count}",
+            $"Узел: {_node.LocalAddress}:{_node.ListeningPort}  {_glyphs.MiddleDot}  Онлайн: {online}  {_glyphs.MiddleDot}  Групп: {_allGroups.Count}  {_glyphs.MiddleDot}  LAN-комнат: {_publicRooms.Count}",
             "",
             "  [Мышь]    Клик по чатам, кнопкам, скролл колесом",
-            "  [↑ / ↓]   Выбрать чат или группу слева",
+            $"  [{_glyphs.ArrowsVertical}]   Выбрать чат или группу слева",
             "  [Enter]   Открыть чат и начать писать",
             "  [  F2 ]   Профиль и статус",
             "  [  F3 ]   Создать группу / войти в LAN-комнату",
@@ -1680,7 +1681,7 @@ public sealed class TuiApp : IAsyncDisposable
         });
 
         var statusFocused = _modalFieldIndex == 1;
-        DrawingPrimitives.DrawText(_buffer, mx + 2, my + 5, "Статус (клик или ← / →):", statusFocused ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
+        DrawingPrimitives.DrawText(_buffer, mx + 2, my + 5, $"Статус (клик или {_glyphs.ArrowsHorizontal}):", statusFocused ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
         var sx = mx + 2;
         foreach (var st in new[] { PeerStatus.Online, PeerStatus.Away, PeerStatus.Busy })
         {
@@ -1784,8 +1785,8 @@ public sealed class TuiApp : IAsyncDisposable
         // Kind selector
         DrawingPrimitives.DrawText(_buffer, mx + 2, row, "Тип чата:", _groupModalSection == 1 ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, modalW - 4, CellStyle.Bold);
         row++;
-        var privText = _groupModalKind == GroupKind.Private ? " ● Приватная группа " : " ○ Приватная группа ";
-        var pubText = _groupModalKind == GroupKind.PublicRoom ? " ● Публичная LAN-комната " : " ○ Публичная LAN-комната ";
+        var privText = _groupModalKind == GroupKind.Private ? $" {_glyphs.StatusOnline} Приватная группа " : $" {_glyphs.StatusOffline} Приватная группа ";
+        var pubText = _groupModalKind == GroupKind.PublicRoom ? $" {_glyphs.StatusOnline} Публичная LAN-комната " : $" {_glyphs.StatusOffline} Публичная LAN-комната ";
 
         DrawingPrimitives.DrawText(_buffer, mx + 2, row, privText, _groupModalKind == GroupKind.Private ? Theme.Mauve : Theme.TextMuted, _groupModalKind == GroupKind.Private ? Theme.BgSelected : Theme.BgBase, privText.Length);
         RegisterClick(mx + 2, row, privText.Length, 1, () =>
@@ -1869,25 +1870,25 @@ public sealed class TuiApp : IAsyncDisposable
         DrawingPrimitives.DrawText(_buffer, x, y, label, focused ? Theme.Accent : Theme.TextSecondary, Theme.BgPanel, width, CellStyle.Bold);
         var bg = Theme.BgBase;
         DrawingPrimitives.FillRect(_buffer, x, y + 1, width, 1, bg);
-        var text = focused ? value + "▌" : value;
+        var text = focused ? value + _glyphs.Cursor : value;
         DrawingPrimitives.DrawText(_buffer, x + 1, y + 1, text, Theme.TextPrimary, bg, width - 2);
     }
 
-    private static (char Icon, RgbColor Color, string Label) GetStatusStyle(PeerStatus status) => status switch
+    private (char Icon, RgbColor Color, string Label) GetStatusStyle(PeerStatus status) => status switch
     {
-        PeerStatus.Online => ('●', Theme.Online, "Online"),
-        PeerStatus.Away => ('◐', Theme.Away, "Away"),
-        PeerStatus.Busy => ('⊘', Theme.Busy, "Busy"),
-        _ => ('○', Theme.Offline, "Offline")
+        PeerStatus.Online => (_glyphs.StatusOnline, Theme.Online, "Online"),
+        PeerStatus.Away => (_glyphs.StatusAway, Theme.Away, "Away"),
+        PeerStatus.Busy => (_glyphs.StatusBusy, Theme.Busy, "Busy"),
+        _ => (_glyphs.StatusOffline, Theme.Offline, "Offline")
     };
 
     private (string Glyph, RgbColor Color) GetDeliveryGlyph(ChatMessage msg) => msg.DeliveryState switch
     {
-        MessageDeliveryState.Sending => (SpinnerFrames[_spinnerTick].ToString(), Theme.Away),
-        MessageDeliveryState.Sent => ("✓", Theme.TextSecondary),
-        MessageDeliveryState.Delivered => ("✓✓", Theme.TextSecondary),
-        MessageDeliveryState.Read => ("✓✓", Theme.Teal),
-        MessageDeliveryState.Failed => ("!", Theme.Busy),
+        MessageDeliveryState.Sending => (_glyphs.SpinnerFrames[_spinnerTick % _glyphs.SpinnerFrames.Length].ToString(), Theme.Away),
+        MessageDeliveryState.Sent => (_glyphs.DeliverySent, Theme.TextSecondary),
+        MessageDeliveryState.Delivered => (_glyphs.DeliveryDelivered, Theme.TextSecondary),
+        MessageDeliveryState.Read => (_glyphs.DeliveryRead, Theme.Teal),
+        MessageDeliveryState.Failed => (_glyphs.DeliveryFailed, Theme.Busy),
         _ => ("", Theme.TextMuted)
     };
 

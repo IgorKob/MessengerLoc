@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using MessengerLoc.Core.Models;
 
 namespace MessengerLoc.Core.Protocol;
@@ -108,16 +109,32 @@ public sealed record GroupTypingPayload
     public bool IsTyping { get; init; }
 }
 
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(PublicRoomBeacon))]
+[JsonSerializable(typeof(PeerBeacon))]
+[JsonSerializable(typeof(HandshakePayload))]
+[JsonSerializable(typeof(ChatMessagePayload))]
+[JsonSerializable(typeof(MessageAckPayload))]
+[JsonSerializable(typeof(TypingPayload))]
+[JsonSerializable(typeof(StatusPayload))]
+[JsonSerializable(typeof(GroupSyncPayload))]
+[JsonSerializable(typeof(GroupChatMessagePayload))]
+[JsonSerializable(typeof(GroupTypingPayload))]
+internal sealed partial class MessengerWireJsonContext : JsonSerializerContext;
+
 public static class WireJson
 {
-    public static readonly JsonSerializerOptions Options = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
+    public static JsonSerializerOptions Options => MessengerWireJsonContext.Default.Options;
 
-    public static byte[] Serialize<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, Options);
+    public static byte[] Serialize<T>(T value) =>
+        JsonSerializer.SerializeToUtf8Bytes(value, GetTypeInfo<T>());
 
     public static T? Deserialize<T>(ReadOnlySpan<byte> utf8Bytes) =>
-        JsonSerializer.Deserialize<T>(utf8Bytes, Options);
+        JsonSerializer.Deserialize(utf8Bytes, GetTypeInfo<T>());
+
+    private static JsonTypeInfo<T> GetTypeInfo<T>() =>
+        (JsonTypeInfo<T>)(MessengerWireJsonContext.Default.GetTypeInfo(typeof(T))
+            ?? throw new InvalidOperationException($"Type '{typeof(T).FullName}' is not registered for AOT JSON serialization."));
 }
