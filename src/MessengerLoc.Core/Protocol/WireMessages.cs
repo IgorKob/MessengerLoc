@@ -109,6 +109,75 @@ public sealed record GroupTypingPayload
     public bool IsTyping { get; init; }
 }
 
+public sealed record MessageEditPayload
+{
+    public Guid OpId { get; init; }
+    public Guid MessageId { get; init; }
+    public Guid ConversationId { get; init; }
+    public ConversationKind ConversationKind { get; init; } = ConversationKind.Direct;
+    public Guid SenderId { get; init; }
+    public string NewText { get; init; } = string.Empty;
+    public long EditVersion { get; init; }
+    public DateTimeOffset EditedAtUtc { get; init; }
+}
+
+public sealed record MessageDeletePayload
+{
+    public Guid OpId { get; init; }
+    public Guid MessageId { get; init; }
+    public Guid ConversationId { get; init; }
+    public ConversationKind ConversationKind { get; init; } = ConversationKind.Direct;
+    public Guid SenderId { get; init; }
+    public long Version { get; init; }
+    public DateTimeOffset DeletedAtUtc { get; init; }
+}
+
+public sealed record MutationAckPayload
+{
+    public Guid OpId { get; init; }
+    public Guid MessageId { get; init; }
+    public long Version { get; init; }
+}
+
+public sealed record GroupHistoryDigestEntry
+{
+    public Guid MessageId { get; init; }
+    public long EditVersion { get; init; }
+    public bool IsDeleted { get; init; }
+}
+
+public sealed record GroupHistoryDigestPayload
+{
+    public Guid GroupId { get; init; }
+    public List<GroupHistoryDigestEntry> Entries { get; init; } = [];
+}
+
+public sealed record GroupHistoryPullRequestPayload
+{
+    public Guid GroupId { get; init; }
+    public List<Guid> MessageIds { get; init; } = [];
+}
+
+public sealed record GroupHistoryEntry
+{
+    public Guid MessageId { get; init; }
+    public Guid GroupId { get; init; }
+    public Guid SenderId { get; init; }
+    public string SenderName { get; init; } = string.Empty;
+    public string Text { get; init; } = string.Empty;
+    public DateTimeOffset TimestampUtc { get; init; }
+    public long EditVersion { get; init; }
+    public DateTimeOffset? EditedAtUtc { get; init; }
+    public bool IsDeleted { get; init; }
+    public DateTimeOffset? DeletedAtUtc { get; init; }
+}
+
+public sealed record GroupHistoryBatchPayload
+{
+    public Guid GroupId { get; init; }
+    public List<GroupHistoryEntry> Messages { get; init; } = [];
+}
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
@@ -122,6 +191,14 @@ public sealed record GroupTypingPayload
 [JsonSerializable(typeof(GroupSyncPayload))]
 [JsonSerializable(typeof(GroupChatMessagePayload))]
 [JsonSerializable(typeof(GroupTypingPayload))]
+[JsonSerializable(typeof(MessageEditPayload))]
+[JsonSerializable(typeof(MessageDeletePayload))]
+[JsonSerializable(typeof(MutationAckPayload))]
+[JsonSerializable(typeof(GroupHistoryDigestEntry))]
+[JsonSerializable(typeof(GroupHistoryDigestPayload))]
+[JsonSerializable(typeof(GroupHistoryPullRequestPayload))]
+[JsonSerializable(typeof(GroupHistoryEntry))]
+[JsonSerializable(typeof(GroupHistoryBatchPayload))]
 internal sealed partial class MessengerWireJsonContext : JsonSerializerContext;
 
 public static class WireJson
