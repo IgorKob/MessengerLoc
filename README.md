@@ -10,9 +10,7 @@ Serverless peer-to-peer мессенджер для локальной сети 
 - Статусы присутствия (`Online`, `Away`, `Busy`, `Offline`), кастомный статус-текст и смена имени.
 - Индикатор «печатает...» и статусы доставки сообщений (`○` → `✓` → `✓✓` доставлено / `✓✓` прочитано).
 - Полная поддержка мыши и клавиатуры в TUI.
-
-- Автоматический выбор набора символов (`--glyphs auto|rich|compat|ascii`, `--compat`, `--ascii`) для идеального отображения как в современных терминалах, так и в старом `conhost.exe`.
-- Готовая сборка под **NativeAOT** (`MessengerLoc.exe`) и одиночный Windows-установщик (`MessengerLoc-Setup-win-x64.exe`) со встроенным шрифтом `Cascadia Mono`, профилем Windows Terminal, добавлением в `PATH` и удалением через Windows.
+- Готовая сборка под **NativeAOT** (`MessengerLoc.exe`) и одиночный Windows-установщик (`MessengerLoc-Setup-win-x64.exe`) со встроенным шрифтом `Cascadia Mono`, профилем Windows Terminal, автоматической настройкой шрифта для `conhost.exe`, добавлением в `PATH` и удалением через Windows.
 
 ## Сборка и установщик (Windows)
 

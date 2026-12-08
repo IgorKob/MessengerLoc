@@ -5,6 +5,7 @@ namespace MessengerLoc.Tui.Rendering;
 
 /// <summary>
 /// Enables ANSI/VT100 TrueColor processing, console mouse input, and manages alternate screen lifecycle.
+/// When running in legacy conhost.exe, prefers the installed Cascadia Mono font so box-drawing and status glyphs render cleanly.
 /// </summary>
 public sealed class ConsoleNative : IDisposable
 {
@@ -21,8 +22,11 @@ public sealed class ConsoleNative : IDisposable
 
     private readonly bool _originalTreatControlCAsInput;
     private readonly IntPtr _stdInHandle;
+    private readonly IntPtr _stdOutHandle;
     private readonly bool _hasOriginalInputMode;
     private readonly uint _originalInputMode;
+    private readonly bool _hasOriginalFont;
+    private readonly ConsoleFontInfoEx _originalFont;
     private bool _disposed;
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -40,6 +44,12 @@ public sealed class ConsoleNative : IDisposable
         bool bMaximumWindow,
         ref ConsoleFontInfoEx lpConsoleCurrentFontEx);
 
+    [DllImport("kernel32.dll", EntryPoint = "SetCurrentConsoleFontEx", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetCurrentConsoleFontEx(
+        IntPtr hConsoleOutput,
+        bool bMaximumWindow,
+        ref ConsoleFontInfoEx lpConsoleCurrentFontEx);
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private unsafe struct ConsoleFontInfoEx
     {
@@ -52,72 +62,6 @@ public sealed class ConsoleNative : IDisposable
         public fixed char FaceName[32];
     }
 
-    private static readonly string[] RichFontPrefixes =
-    [
-        "Cascadia",
-        "Caskaydia",
-        "JetBrains",
-        "Fira",
-        "Hack",
-        "Meslo",
-        "DejaVu",
-        "Iosevka",
-        "Sarasa",
-        "Nerd"
-    ];
-
-    public static bool HasRichFontSupport()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return true;
-        }
-
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION")) ||
-            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TERM_PROGRAM")) ||
-            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ConEmuPID")))
-        {
-            return true;
-        }
-
-        var faceName = TryGetActiveConsoleFontFace();
-        if (string.IsNullOrWhiteSpace(faceName))
-        {
-            return false;
-        }
-
-        foreach (var prefix in RichFontPrefixes)
-        {
-            if (faceName.Contains(prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static unsafe string? TryGetActiveConsoleFontFace()
-    {
-        var outHandle = GetStdHandle(StdOutputHandle);
-        if (outHandle == IntPtr.Zero || outHandle == new IntPtr(-1))
-        {
-            return null;
-        }
-
-        var info = new ConsoleFontInfoEx
-        {
-            cbSize = (uint)sizeof(ConsoleFontInfoEx)
-        };
-
-        if (!GetCurrentConsoleFontEx(outHandle, false, ref info))
-        {
-            return null;
-        }
-
-        return new string(info.FaceName).TrimEnd('\0');
-    }
-
     public ConsoleNative()
     {
         Console.OutputEncoding = Encoding.UTF8;
@@ -125,10 +69,20 @@ public sealed class ConsoleNative : IDisposable
 
         if (OperatingSystem.IsWindows())
         {
-            var outHandle = GetStdHandle(StdOutputHandle);
-            if (outHandle != IntPtr.Zero && GetConsoleMode(outHandle, out var outMode))
+            _stdOutHandle = GetStdHandle(StdOutputHandle);
+            if (_stdOutHandle != IntPtr.Zero &&
+                _stdOutHandle != new IntPtr(-1) &&
+                GetConsoleMode(_stdOutHandle, out var outMode))
             {
-                SetConsoleMode(outHandle, outMode | EnableProcessedOutput | EnableVirtualTerminalProcessing);
+                SetConsoleMode(_stdOutHandle, outMode | EnableProcessedOutput | EnableVirtualTerminalProcessing);
+
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION")) &&
+                    string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TERM_PROGRAM")) &&
+                    TryApplyConhostFont(_stdOutHandle, "Cascadia Mono", out var originalFont))
+                {
+                    _hasOriginalFont = true;
+                    _originalFont = originalFont;
+                }
             }
 
             _stdInHandle = GetStdHandle(StdInputHandle);
@@ -152,7 +106,40 @@ public sealed class ConsoleNative : IDisposable
             : "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
     }
 
-    public void Dispose()
+    private static unsafe bool TryApplyConhostFont(IntPtr outHandle, string faceName, out ConsoleFontInfoEx previous)
+    {
+        var current = new ConsoleFontInfoEx { cbSize = (uint)sizeof(ConsoleFontInfoEx) };
+        if (!GetCurrentConsoleFontEx(outHandle, false, ref current))
+        {
+            previous = default;
+            return false;
+        }
+
+        previous = current;
+        var currentFace = new string(current.FaceName).TrimEnd('\0');
+        if (currentFace.Contains("Cascadia", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var next = new ConsoleFontInfoEx
+        {
+            cbSize = (uint)sizeof(ConsoleFontInfoEx),
+            dwFontSizeY = current.dwFontSizeY > 0 ? current.dwFontSizeY : (short)16,
+            FontFamily = 0x36, // FF_MODERN | FIXED_PITCH
+            FontWeight = 400
+        };
+
+        var span = faceName.AsSpan(0, Math.Min(faceName.Length, 31));
+        for (var i = 0; i < span.Length; i++)
+        {
+            next.FaceName[i] = span[i];
+        }
+
+        return SetCurrentConsoleFontEx(outHandle, false, ref next);
+    }
+
+    public unsafe void Dispose()
     {
         if (_disposed)
         {
@@ -163,6 +150,13 @@ public sealed class ConsoleNative : IDisposable
         if (_hasOriginalInputMode)
         {
             SetConsoleMode(_stdInHandle, _originalInputMode);
+        }
+
+        if (_hasOriginalFont)
+        {
+            var prev = _originalFont;
+            prev.cbSize = (uint)sizeof(ConsoleFontInfoEx);
+            SetCurrentConsoleFontEx(_stdOutHandle, false, ref prev);
         }
 
         Console.TreatControlCAsInput = _originalTreatControlCAsInput;

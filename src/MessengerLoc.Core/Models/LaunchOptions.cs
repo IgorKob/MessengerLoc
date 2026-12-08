@@ -9,7 +9,6 @@ public sealed record LaunchOptions
     public string? DisplayNameOverride { get; init; }
     public int TcpPort { get; init; }
     public int DiscoveryPort { get; init; } = 45888;
-    public GlyphMode GlyphMode { get; init; } = GlyphMode.Auto;
     public bool ShowHelp { get; init; }
 
     public static LaunchOptions Parse(string[] args)
@@ -18,7 +17,6 @@ public sealed record LaunchOptions
         string? name = null;
         var tcpPort = 0;
         var discoveryPort = 45888;
-        var glyphMode = GlyphMode.Auto;
         var showHelp = false;
 
         for (var i = 0; i < args.Length; i++)
@@ -44,24 +42,6 @@ public sealed record LaunchOptions
             {
                 discoveryPort = parsedDisc;
             }
-            else if (arg is "--compat")
-            {
-                glyphMode = GlyphMode.Compat;
-            }
-            else if (arg is "--ascii")
-            {
-                glyphMode = GlyphMode.Ascii;
-            }
-            else if (arg is "--glyphs" && i + 1 < args.Length)
-            {
-                glyphMode = args[++i].Trim().ToLowerInvariant() switch
-                {
-                    "rich" or "unicode" => GlyphMode.Rich,
-                    "compat" or "basic" => GlyphMode.Compat,
-                    "ascii" => GlyphMode.Ascii,
-                    _ => GlyphMode.Auto
-                };
-            }
         }
 
         return new LaunchOptions
@@ -70,7 +50,6 @@ public sealed record LaunchOptions
             DisplayNameOverride = string.IsNullOrWhiteSpace(name) ? null : name,
             TcpPort = tcpPort,
             DiscoveryPort = discoveryPort,
-            GlyphMode = glyphMode,
             ShowHelp = showHelp
         };
     }

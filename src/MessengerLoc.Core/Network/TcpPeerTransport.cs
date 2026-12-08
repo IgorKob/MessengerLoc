@@ -78,12 +78,6 @@ public sealed class TcpPeerTransport : IAsyncDisposable
             RemoveConnection(peer.PeerId, conn);
             await conn.DisposeAsync().ConfigureAwait(false);
 
-            if (!hadCached)
-            {
-                _onLog?.Invoke($"TCP send failed to {peer.DisplayName}: {ex.Message}");
-                return false;
-            }
-
             _onLog?.Invoke($"TCP send failed to {peer.DisplayName}: {ex.Message}. Retrying once...");
             var retryConn = await GetOrConnectAsync(peer, cancellationToken).ConfigureAwait(false);
             if (retryConn is null)
@@ -187,7 +181,13 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 _onFrameReceived,
                 OnConnectionClosed);
 
-            return RegisterConnection(remoteHandshake.PeerId, conn);
+            var active = RegisterConnection(remoteHandshake.PeerId, conn);
+            if (!ReferenceEquals(active, conn))
+            {
+                await conn.DisposeAsync().ConfigureAwait(false);
+            }
+
+            return active;
         }
         catch (Exception ex)
         {
@@ -322,10 +322,10 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                 }
             }
 
-            // Replace older/losing connection.
+            // Replace older/losing connection; let any in-flight inbound frames drain before disposing.
             if (_connections.TryUpdate(remotePeerId, candidate, existing))
             {
-                _ = existing.DisposeAsync();
+                _ = existing.RetireAndDrainAsync();
                 candidate.StartReadLoop(_cts.Token);
                 return candidate;
             }
@@ -466,6 +466,41 @@ public sealed class TcpPeerTransport : IAsyncDisposable
                     _onClosed(_remotePeerId, this);
                 }
             }
+        }
+
+        public async Task RetireAndDrainAsync()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await _writeLock.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (_client.Connected)
+                    {
+                        _client.Client.Shutdown(SocketShutdown.Send);
+                    }
+                }
+                finally
+                {
+                    _writeLock.Release();
+                }
+            }
+            catch
+            {
+                // Ignore half-close errors.
+            }
+
+            if (_readTask is not null)
+            {
+                await Task.WhenAny(_readTask, Task.Delay(1500)).ConfigureAwait(false);
+            }
+
+            await DisposeAsync().ConfigureAwait(false);
         }
 
         public async ValueTask DisposeAsync()

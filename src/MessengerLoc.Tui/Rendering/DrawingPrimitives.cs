@@ -2,8 +2,6 @@ namespace MessengerLoc.Tui.Rendering;
 
 public static class DrawingPrimitives
 {
-    public static GlyphSet Glyphs { get; set; } = GlyphSet.Rich;
-
     public static void FillRect(CellBuffer buf, int x, int y, int width, int height, RgbColor bg)
     {
         for (var dy = 0; dy < height; dy++)
@@ -47,21 +45,21 @@ public static class DrawingPrimitives
 
         FillRect(buf, x, y, width, height, fillBg);
 
-        buf.SetCell(x, y, Glyphs.BoxTopLeft, borderColor, fillBg);
-        buf.SetCell(x + width - 1, y, Glyphs.BoxTopRight, borderColor, fillBg);
-        buf.SetCell(x, y + height - 1, Glyphs.BoxBottomLeft, borderColor, fillBg);
-        buf.SetCell(x + width - 1, y + height - 1, Glyphs.BoxBottomRight, borderColor, fillBg);
+        buf.SetCell(x, y, '╭', borderColor, fillBg);
+        buf.SetCell(x + width - 1, y, '╮', borderColor, fillBg);
+        buf.SetCell(x, y + height - 1, '╰', borderColor, fillBg);
+        buf.SetCell(x + width - 1, y + height - 1, '╯', borderColor, fillBg);
 
         for (var dx = 1; dx < width - 1; dx++)
         {
-            buf.SetCell(x + dx, y, Glyphs.BoxHorizontal, borderColor, fillBg);
-            buf.SetCell(x + dx, y + height - 1, Glyphs.BoxHorizontal, borderColor, fillBg);
+            buf.SetCell(x + dx, y, '─', borderColor, fillBg);
+            buf.SetCell(x + dx, y + height - 1, '─', borderColor, fillBg);
         }
 
         for (var dy = 1; dy < height - 1; dy++)
         {
-            buf.SetCell(x, y + dy, Glyphs.BoxVertical, borderColor, fillBg);
-            buf.SetCell(x + width - 1, y + dy, Glyphs.BoxVertical, borderColor, fillBg);
+            buf.SetCell(x, y + dy, '│', borderColor, fillBg);
+            buf.SetCell(x + width - 1, y + dy, '│', borderColor, fillBg);
         }
 
         if (!string.IsNullOrEmpty(title) && width > 6)
@@ -70,9 +68,7 @@ public static class DrawingPrimitives
             var maxTitleLen = width - 4;
             if (label.Length > maxTitleLen)
             {
-                var ellipsis = Glyphs.Ellipsis;
-                var keep = Math.Max(0, maxTitleLen - ellipsis.Length);
-                label = keep > 0 ? label[..keep] + ellipsis : ellipsis[..maxTitleLen];
+                label = label[..Math.Max(1, maxTitleLen - 1)] + "…";
             }
 
             DrawText(buf, x + 2, y, label, titleColor ?? borderColor, fillBg, maxTitleLen, CellStyle.Bold);
@@ -97,18 +93,12 @@ public static class DrawingPrimitives
         var count = Math.Min(text.Length, maxWidth);
         if (text.Length > maxWidth && maxWidth >= 2)
         {
-            var ellipsis = Glyphs.Ellipsis;
-            var prefixLen = Math.Max(0, maxWidth - ellipsis.Length);
-            for (var i = 0; i < prefixLen; i++)
+            for (var i = 0; i < maxWidth - 1; i++)
             {
                 buf.SetCell(x + i, y, text[i], fg, bg, style);
             }
 
-            for (var j = 0; j < Math.Min(ellipsis.Length, maxWidth - prefixLen); j++)
-            {
-                buf.SetCell(x + prefixLen + j, y, ellipsis[j], fg, bg, style);
-            }
-
+            buf.SetCell(x + maxWidth - 1, y, '…', fg, bg, style);
             return;
         }
 

@@ -8,19 +8,18 @@ namespace MessengerLoc.Core.Tests;
 public sealed class LaunchOptionsTests
 {
     [Fact]
-    public void Parse_SupportsGlyphAndHelpFlags()
+    public void Parse_SupportsCliAndHelpFlags()
     {
-        var compat = LaunchOptions.Parse(["--compat", "--profile", "alice"]);
-        Assert.Equal(GlyphMode.Compat, compat.GlyphMode);
-        Assert.Equal("alice", compat.ProfileSlot);
-        Assert.False(compat.ShowHelp);
+        var parsed = LaunchOptions.Parse(["--profile", "alice", "--name", "Alice", "--port", "5001", "--discovery-port", "45999", "--help"]);
+        Assert.Equal("alice", parsed.ProfileSlot);
+        Assert.Equal("Alice", parsed.DisplayNameOverride);
+        Assert.Equal(5001, parsed.TcpPort);
+        Assert.Equal(45999, parsed.DiscoveryPort);
+        Assert.True(parsed.ShowHelp);
 
-        var ascii = LaunchOptions.Parse(["--ascii"]);
-        Assert.Equal(GlyphMode.Ascii, ascii.GlyphMode);
-
-        var explicitRich = LaunchOptions.Parse(["--glyphs", "rich", "--help"]);
-        Assert.Equal(GlyphMode.Rich, explicitRich.GlyphMode);
-        Assert.True(explicitRich.ShowHelp);
+        var defaults = LaunchOptions.Parse([]);
+        Assert.Equal("default", defaults.ProfileSlot);
+        Assert.False(defaults.ShowHelp);
     }
 
     [Fact]

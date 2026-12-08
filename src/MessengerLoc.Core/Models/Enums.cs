@@ -50,14 +50,3 @@ public enum MessageDeliveryState
     Read = 3,
     Failed = 4
 }
-
-/// <summary>
-/// Controls which character set the TUI uses for borders, icons, and spinners.
-/// </summary>
-public enum GlyphMode
-{
-    Auto = 0,
-    Rich = 1,
-    Compat = 2,
-    Ascii = 3
-}
