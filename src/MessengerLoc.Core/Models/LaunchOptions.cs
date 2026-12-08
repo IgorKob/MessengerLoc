@@ -9,6 +9,7 @@ public sealed record LaunchOptions
     public string? DisplayNameOverride { get; init; }
     public int TcpPort { get; init; }
     public int DiscoveryPort { get; init; } = 45888;
+    public bool ShowHelp { get; init; }
 
     public static LaunchOptions Parse(string[] args)
     {
@@ -16,11 +17,16 @@ public sealed record LaunchOptions
         string? name = null;
         var tcpPort = 0;
         var discoveryPort = 45888;
+        var showHelp = false;
 
         for (var i = 0; i < args.Length; i++)
         {
             var arg = args[i];
-            if (arg is "--profile" or "-p" && i + 1 < args.Length)
+            if (arg is "--help" or "-h" or "/?")
+            {
+                showHelp = true;
+            }
+            else if (arg is "--profile" or "-p" && i + 1 < args.Length)
             {
                 slot = SanitizeSlot(args[++i]);
             }
@@ -43,7 +49,8 @@ public sealed record LaunchOptions
             ProfileSlot = slot,
             DisplayNameOverride = string.IsNullOrWhiteSpace(name) ? null : name,
             TcpPort = tcpPort,
-            DiscoveryPort = discoveryPort
+            DiscoveryPort = discoveryPort,
+            ShowHelp = showHelp
         };
     }
 

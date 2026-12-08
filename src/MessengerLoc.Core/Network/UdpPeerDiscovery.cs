@@ -68,9 +68,18 @@ public sealed class UdpPeerDiscovery : IAsyncDisposable
 
     public void TriggerAnnounce()
     {
-        if (!_cts.IsCancellationRequested)
+        if (_cts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        try
         {
             _announceSignal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Discovery is shutting down concurrently.
         }
     }
 
@@ -184,7 +193,18 @@ public sealed class UdpPeerDiscovery : IAsyncDisposable
     private async Task AnnounceLoopAsync(CancellationToken ct)
     {
         // Send immediate announcement on startup.
-        await SendBeaconAsync(BeaconKind.Announce, ct).ConfigureAwait(false);
+        try
+        {
+            await SendBeaconAsync(BeaconKind.Announce, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _onLog?.Invoke($"UDP Announce error: {ex.Message}");
+        }
 
         while (!ct.IsCancellationRequested)
         {
@@ -217,7 +237,7 @@ public sealed class UdpPeerDiscovery : IAsyncDisposable
             return;
         }
 
-        var buffer = new byte[4096];
+        var buffer = new byte[65535];
         EndPoint remoteEndPoint = new IPEndPoint(IPAddress.Any, 0);
 
         while (!ct.IsCancellationRequested)
@@ -233,7 +253,7 @@ public sealed class UdpPeerDiscovery : IAsyncDisposable
                 }
 
                 var beacon = WireJson.Deserialize<PeerBeacon>(buffer.AsSpan(0, result.ReceivedBytes));
-                if (beacon is null || beacon.PeerId == Guid.Empty || beacon.TcpPort <= 0)
+                if (beacon is null || beacon.PeerId == Guid.Empty || beacon.TcpPort is <= 0 or > 65535)
                 {
                     continue;
                 }
@@ -297,7 +317,14 @@ public sealed class UdpPeerDiscovery : IAsyncDisposable
             return;
         }
 
-        // Best-effort Goodbye packet before shutting down.
+        await _cts.CancelAsync().ConfigureAwait(false);
+
+        if (_announceTask is not null)
+        {
+            await Task.WhenAny(_announceTask, Task.Delay(300)).ConfigureAwait(false);
+        }
+
+        // Best-effort Goodbye packet after announce loop stops so Announce never follows Goodbye.
         if (_socket is not null)
         {
             try
@@ -311,8 +338,6 @@ public sealed class UdpPeerDiscovery : IAsyncDisposable
             }
         }
 
-        await _cts.CancelAsync().ConfigureAwait(false);
-
         try
         {
             _socket?.Dispose();
@@ -322,12 +347,9 @@ public sealed class UdpPeerDiscovery : IAsyncDisposable
             // Ignore dispose errors.
         }
 
-        var tasks = new List<Task>(2);
-        if (_receiveTask is not null) tasks.Add(_receiveTask);
-        if (_announceTask is not null) tasks.Add(_announceTask);
-        if (tasks.Count > 0)
+        if (_receiveTask is not null)
         {
-            await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(500)).ConfigureAwait(false);
+            await Task.WhenAny(_receiveTask, Task.Delay(300)).ConfigureAwait(false);
         }
 
         _announceSignal.Dispose();

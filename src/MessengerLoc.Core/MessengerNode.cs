@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using MessengerLoc.Core.Models;
@@ -20,12 +21,14 @@ public sealed class MessengerNode : IAsyncDisposable
     private readonly IMessageStore _messageStore;
     private readonly PeerRegistry _registry = new();
     private readonly GroupRegistry _groupRegistry = new();
+    private readonly ConcurrentDictionary<Guid, byte> _leftGroups = new();
     private readonly CancellationTokenSource _cts = new();
 
     private UdpPeerDiscovery? _discovery;
     private TcpPeerTransport? _transport;
     private Task? _watchdogTask;
     private Guid? _activeConversationId;
+    private int _disposeState;
 
     public UserProfile Profile { get; private set; } = new();
     public int ListeningPort => _transport?.ListeningPort ?? 0;
@@ -83,7 +86,16 @@ public sealed class MessengerNode : IAsyncDisposable
                 BuildBeacon,
                 HandleBeacon,
                 EmitLog);
-            _discovery.Start();
+            try
+            {
+                _discovery.Start();
+            }
+            catch
+            {
+                await _transport.DisposeAsync().ConfigureAwait(false);
+                _transport = null;
+                throw;
+            }
         }
 
         _watchdogTask = Task.Run(() => WatchdogLoopAsync(_cts.Token));
@@ -128,8 +140,14 @@ public sealed class MessengerNode : IAsyncDisposable
                 return;
             }
 
+            var failedSenders = new HashSet<Guid>();
             foreach (var msg in groupNewlyRead)
             {
+                if (failedSenders.Contains(msg.SenderId))
+                {
+                    continue;
+                }
+
                 if (_registry.TryGet(msg.SenderId, out var sender) && sender is not null && sender.Status != PeerStatus.Offline)
                 {
                     var ack = WireJson.Serialize(new MessageAckPayload
@@ -138,7 +156,10 @@ public sealed class MessengerNode : IAsyncDisposable
                         ConversationId = conversationId,
                         DeliveryState = MessageDeliveryState.Read
                     });
-                    await _transport.SendAsync(sender, PacketType.GroupMessageAck, ack, cancellationToken).ConfigureAwait(false);
+                    if (!await _transport.SendAsync(sender, PacketType.GroupMessageAck, ack, cancellationToken).ConfigureAwait(false))
+                    {
+                        failedSenders.Add(msg.SenderId);
+                    }
                 }
             }
 
@@ -212,7 +233,7 @@ public sealed class MessengerNode : IAsyncDisposable
 
         MessageReceived?.Invoke(message);
 
-        if (_transport is null || !_registry.TryGet(peerId, out var peer) || peer is null)
+        if (_transport is null || !_registry.TryGet(peerId, out var peer) || peer is null || peer.Status == PeerStatus.Offline)
         {
             await UpdateMessageStateAsync(message.MessageId, MessageDeliveryState.Failed, cancellationToken)
                 .ConfigureAwait(false);
@@ -229,8 +250,19 @@ public sealed class MessengerNode : IAsyncDisposable
             TimestampUtc = message.TimestampUtc
         });
 
-        var sent = await _transport.SendAsync(peer, PacketType.ChatMessage, payload, cancellationToken)
-            .ConfigureAwait(false);
+        bool sent;
+        try
+        {
+            sent = await _transport.SendAsync(peer, PacketType.ChatMessage, payload, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await UpdateMessageStateAsync(message.MessageId, MessageDeliveryState.Failed, CancellationToken.None)
+                .ConfigureAwait(false);
+            throw;
+        }
+
         var nextState = sent ? MessageDeliveryState.Sent : MessageDeliveryState.Failed;
         await UpdateMessageStateAsync(message.MessageId, nextState, cancellationToken).ConfigureAwait(false);
 
@@ -283,8 +315,17 @@ public sealed class MessengerNode : IAsyncDisposable
                 Status = Profile.Status,
                 StatusText = Profile.StatusText
             });
-            await _transport.BroadcastToConnectedAsync(PacketType.StatusUpdate, payload, cancellationToken)
-                .ConfigureAwait(false);
+            using var broadcastCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            broadcastCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            try
+            {
+                await _transport.BroadcastToConnectedAsync(PacketType.StatusUpdate, payload, broadcastCts.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Best-effort status broadcast timed out.
+            }
         }
     }
 
@@ -319,6 +360,7 @@ public sealed class MessengerNode : IAsyncDisposable
             IsJoined = true
         };
 
+        _leftGroups.TryRemove(groupId, out _);
         var saved = _groupRegistry.UpsertGroup(group);
         await _messageStore.UpsertGroupAsync(saved, cancellationToken).ConfigureAwait(false);
         GroupUpdated?.Invoke(saved);
@@ -361,6 +403,7 @@ public sealed class MessengerNode : IAsyncDisposable
             IsJoined = true
         };
 
+        _leftGroups.TryRemove(groupId, out _);
         var saved = _groupRegistry.UpsertGroup(joined);
         await _messageStore.UpsertGroupAsync(saved, cancellationToken).ConfigureAwait(false);
         GroupUpdated?.Invoke(saved);
@@ -391,8 +434,7 @@ public sealed class MessengerNode : IAsyncDisposable
             IsJoined = false
         };
 
-        await BroadcastGroupSyncAsync(leftSync, PacketType.GroupMemberSync, cancellationToken).ConfigureAwait(false);
-
+        _leftGroups.TryAdd(groupId, 0);
         _groupRegistry.RemoveGroup(groupId);
         await _messageStore.DeleteGroupAsync(groupId, cancellationToken).ConfigureAwait(false);
         GroupRemoved?.Invoke(groupId);
@@ -402,6 +444,8 @@ public sealed class MessengerNode : IAsyncDisposable
             PublicRoomsChanged?.Invoke();
             _discovery?.TriggerAnnounce();
         }
+
+        await BroadcastGroupSyncAsync(leftSync, PacketType.GroupMemberSync, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<ChatMessage> SendGroupMessageAsync(
@@ -477,7 +521,18 @@ public sealed class MessengerNode : IAsyncDisposable
             return false;
         });
 
-        var results = await Task.WhenAll(sendTasks).ConfigureAwait(false);
+        bool[] results;
+        try
+        {
+            results = await Task.WhenAll(sendTasks).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await UpdateMessageStateAsync(message.MessageId, MessageDeliveryState.Failed, CancellationToken.None)
+                .ConfigureAwait(false);
+            throw;
+        }
+
         var nextState = results.Any(ok => ok) ? MessageDeliveryState.Sent : MessageDeliveryState.Failed;
         await UpdateMessageStateAsync(message.MessageId, nextState, cancellationToken).ConfigureAwait(false);
 
@@ -620,6 +675,11 @@ public sealed class MessengerNode : IAsyncDisposable
                     joined is not null &&
                     roomBeacon.Version > joined.Version)
                 {
+                    var mergedMembers = new HashSet<Guid>(roomBeacon.MemberIds) { Profile.PeerId };
+                    var mergedNames = new Dictionary<Guid, string>(roomBeacon.MemberNames)
+                    {
+                        [Profile.PeerId] = Profile.DisplayName
+                    };
                     var merged = _groupRegistry.UpsertGroup(new GroupConversation
                     {
                         GroupId = roomBeacon.GroupId,
@@ -627,11 +687,11 @@ public sealed class MessengerNode : IAsyncDisposable
                         Kind = GroupKind.PublicRoom,
                         Version = roomBeacon.Version,
                         AvatarColorHex = roomBeacon.AvatarColorHex,
-                        MemberIds = roomBeacon.MemberIds,
-                        MemberNames = roomBeacon.MemberNames,
+                        MemberIds = [.. mergedMembers],
+                        MemberNames = mergedNames,
                         IsJoined = true
                     });
-                    _ = _messageStore.UpsertGroupAsync(merged);
+                    RunStorageBackground(ct => _messageStore.UpsertGroupAsync(merged, ct));
                     GroupUpdated?.Invoke(merged);
                 }
             }
@@ -660,17 +720,30 @@ public sealed class MessengerNode : IAsyncDisposable
         PersistPeerIfChanged(prev, updated);
         PeerUpdated?.Invoke(updated);
 
-        // Sync shared groups with the newly connected peer so offline invites catch up.
+        // Sync shared groups after RegisterConnection finishes inserting the active connection.
         _ = Task.Run(async () =>
         {
-            if (_transport is null) return;
-            foreach (var group in _groupRegistry.GetSnapshot())
+            try
             {
-                if (group.MemberIds.Contains(handshake.PeerId))
+                await Task.Delay(25, _cts.Token).ConfigureAwait(false);
+                if (_transport is null || _cts.IsCancellationRequested) return;
+                foreach (var group in _groupRegistry.GetSnapshot())
                 {
-                    var payload = WireJson.Serialize(ToSyncPayload(group));
-                    await _transport.SendAsync(updated, PacketType.GroupMemberSync, payload).ConfigureAwait(false);
+                    if (group.MemberIds.Contains(handshake.PeerId))
+                    {
+                        var payload = WireJson.Serialize(ToSyncPayload(group));
+                        await _transport.SendAsync(updated, PacketType.GroupMemberSync, payload, _cts.Token)
+                            .ConfigureAwait(false);
+                    }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                // Node shutting down.
+            }
+            catch (Exception ex)
+            {
+                EmitLog($"Group sync after handshake failed: {ex.Message}");
             }
         });
     }
@@ -685,8 +758,59 @@ public sealed class MessengerNode : IAsyncDisposable
             prev.ClientKind != updated.ClientKind ||
             prev.AvatarColorHex != updated.AvatarColorHex)
         {
-            _ = _messageStore.UpsertKnownPeerAsync(updated);
+            RunStorageBackground(ct => _messageStore.UpsertKnownPeerAsync(updated, ct));
         }
+    }
+
+    private void RunStorageBackground(Func<CancellationToken, Task> work)
+    {
+        if (_cts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await work(_cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Node shutting down.
+            }
+            catch (Exception ex)
+            {
+                EmitLog($"Storage background write skipped: {ex.Message}");
+            }
+        });
+    }
+
+    private void SendAckBestEffort(PeerInfo peer, PacketType ackPacketType, MessageAckPayload payloadDto)
+    {
+        if (_transport is null || _cts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var ack = WireJson.Serialize(payloadDto);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var ackCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                ackCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                await _transport.SendAsync(peer, ackPacketType, ack, ackCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Best-effort ACK timeout/shutdown.
+            }
+            catch (Exception ex)
+            {
+                EmitLog($"ACK send skipped: {ex.Message}");
+            }
+        });
     }
 
     private async Task HandleIncomingFrameAsync(Guid remotePeerId, WireFrame frame)
@@ -732,15 +856,14 @@ public sealed class MessengerNode : IAsyncDisposable
 
                 MessageReceived?.Invoke(msg);
 
-                if (_transport is not null && senderPeer is not null)
+                if (senderPeer is not null)
                 {
-                    var ack = WireJson.Serialize(new MessageAckPayload
+                    SendAckBestEffort(senderPeer, PacketType.MessageAck, new MessageAckPayload
                     {
                         MessageId = dto.MessageId,
                         ConversationId = Profile.PeerId,
                         DeliveryState = state
                     });
-                    await _transport.SendAsync(senderPeer, PacketType.MessageAck, ack).ConfigureAwait(false);
                 }
 
                 break;
@@ -754,8 +877,7 @@ public sealed class MessengerNode : IAsyncDisposable
                     return;
                 }
 
-                await UpdateMessageStateAsync(dto.MessageId, dto.DeliveryState, CancellationToken.None)
-                    .ConfigureAwait(false);
+                await ApplyRemoteAckAsync(dto.ConversationId, dto.MessageId, dto.DeliveryState).ConfigureAwait(false);
                 break;
             }
 
@@ -788,7 +910,7 @@ public sealed class MessengerNode : IAsyncDisposable
                 var updatedPeer = _registry.UpdateStatus(remotePeerId, dto, DateTimeOffset.UtcNow);
                 if (updatedPeer is not null)
                 {
-                    _ = _messageStore.UpsertKnownPeerAsync(updatedPeer);
+                    RunStorageBackground(ct => _messageStore.UpsertKnownPeerAsync(updatedPeer, ct));
                     PeerUpdated?.Invoke(updatedPeer);
                 }
 
@@ -804,8 +926,17 @@ public sealed class MessengerNode : IAsyncDisposable
                     return;
                 }
 
-                // Ignore syncs for groups we are no longer a member of.
+                // Ignore syncs for groups we are no longer a member of, or stale syncs for a left group.
                 if (!dto.MemberIds.Contains(Profile.PeerId))
+                {
+                    return;
+                }
+
+                if (frame.Type == PacketType.GroupInvite)
+                {
+                    _leftGroups.TryRemove(dto.GroupId, out _);
+                }
+                else if (_leftGroups.ContainsKey(dto.GroupId))
                 {
                     return;
                 }
@@ -851,6 +982,11 @@ public sealed class MessengerNode : IAsyncDisposable
 
                 if (!_groupRegistry.TryGet(dto.GroupId, out _))
                 {
+                    if (_leftGroups.ContainsKey(dto.GroupId))
+                    {
+                        return;
+                    }
+
                     var stub = _groupRegistry.UpsertGroup(new GroupConversation
                     {
                         GroupId = dto.GroupId,
@@ -902,15 +1038,14 @@ public sealed class MessengerNode : IAsyncDisposable
 
                 MessageReceived?.Invoke(msg);
 
-                if (_transport is not null && senderPeer is not null)
+                if (senderPeer is not null)
                 {
-                    var ack = WireJson.Serialize(new MessageAckPayload
+                    SendAckBestEffort(senderPeer, PacketType.GroupMessageAck, new MessageAckPayload
                     {
                         MessageId = dto.MessageId,
                         ConversationId = dto.GroupId,
                         DeliveryState = state
                     });
-                    await _transport.SendAsync(senderPeer, PacketType.GroupMessageAck, ack).ConfigureAwait(false);
                 }
 
                 break;
@@ -949,8 +1084,7 @@ public sealed class MessengerNode : IAsyncDisposable
                     return;
                 }
 
-                await UpdateMessageStateAsync(dto.MessageId, dto.DeliveryState, CancellationToken.None)
-                    .ConfigureAwait(false);
+                await ApplyRemoteAckAsync(dto.ConversationId, dto.MessageId, dto.DeliveryState).ConfigureAwait(false);
                 break;
             }
         }
@@ -988,6 +1122,26 @@ public sealed class MessengerNode : IAsyncDisposable
         MemberNames = new Dictionary<Guid, string>(group.MemberNames)
     };
 
+    private async Task ApplyRemoteAckAsync(Guid conversationId, Guid messageId, MessageDeliveryState ackState)
+    {
+        if (ackState is not (MessageDeliveryState.Delivered or MessageDeliveryState.Read))
+        {
+            return;
+        }
+
+        if (conversationId != Guid.Empty)
+        {
+            var existing = (await _messageStore.GetMessagesAsync(conversationId, 200, null, CancellationToken.None)
+                .ConfigureAwait(false)).FirstOrDefault(m => m.MessageId == messageId);
+            if (existing is not null && (int)existing.DeliveryState >= (int)ackState)
+            {
+                return;
+            }
+        }
+
+        await UpdateMessageStateAsync(messageId, ackState, CancellationToken.None).ConfigureAwait(false);
+    }
+
     private async Task UpdateMessageStateAsync(Guid messageId, MessageDeliveryState newState, CancellationToken ct)
     {
         await _messageStore.UpdateDeliveryStateAsync(messageId, newState, ct).ConfigureAwait(false);
@@ -1024,6 +1178,10 @@ public sealed class MessengerNode : IAsyncDisposable
             {
                 break;
             }
+            catch (Exception ex)
+            {
+                EmitLog($"Watchdog tick error: {ex.Message}");
+            }
         }
     }
 
@@ -1053,6 +1211,11 @@ public sealed class MessengerNode : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
         await _cts.CancelAsync().ConfigureAwait(false);
 
         if (_discovery is not null)

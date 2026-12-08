@@ -120,10 +120,14 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
                 UPDATE Messages
                 SET DeliveryState = $newState
                 WHERE MessageId = $mid
-                  AND (DeliveryState < $newState OR $newState = $failed);
+                  AND (
+                    (DeliveryState < $newState AND DeliveryState <> $failed)
+                    OR (DeliveryState = $sending AND $newState = $failed)
+                  );
                 """;
             cmd.Parameters.AddWithValue("$mid", messageId.ToString("D"));
             cmd.Parameters.AddWithValue("$newState", (int)newState);
+            cmd.Parameters.AddWithValue("$sending", (int)MessageDeliveryState.Sending);
             cmd.Parameters.AddWithValue("$failed", (int)MessageDeliveryState.Failed);
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -358,60 +362,74 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
             var gid = group.GroupId.ToString("D");
             var updatedMs = (group.LastMessageAtUtc ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
 
-            await using (var convCmd = conn.CreateCommand())
+            long existingVersion = -1;
+            await using (var verCmd = conn.CreateCommand())
             {
-                convCmd.Transaction = tx;
-                convCmd.CommandText = """
-                    INSERT INTO Conversations (ConversationId, Kind, Title, UpdatedAtUtcMs, GroupKind, Version, AvatarColorHex, IsJoined)
-                    VALUES ($gid, $kind, $title, $ts, $gkind, $ver, $color, $joined)
-                    ON CONFLICT(ConversationId) DO UPDATE SET
-                        Kind = excluded.Kind,
-                        Title = excluded.Title,
-                        GroupKind = excluded.GroupKind,
-                        Version = CASE
-                            WHEN excluded.Version > Conversations.Version THEN excluded.Version
-                            ELSE Conversations.Version
-                        END,
-                        AvatarColorHex = excluded.AvatarColorHex,
-                        IsJoined = excluded.IsJoined,
-                        UpdatedAtUtcMs = CASE
-                            WHEN excluded.UpdatedAtUtcMs > Conversations.UpdatedAtUtcMs THEN excluded.UpdatedAtUtcMs
-                            ELSE Conversations.UpdatedAtUtcMs
-                        END;
-                    """;
-                convCmd.Parameters.AddWithValue("$gid", gid);
-                convCmd.Parameters.AddWithValue("$kind", (int)ConversationKind.Group);
-                convCmd.Parameters.AddWithValue("$title", group.Title);
-                convCmd.Parameters.AddWithValue("$ts", updatedMs);
-                convCmd.Parameters.AddWithValue("$gkind", (int)group.Kind);
-                convCmd.Parameters.AddWithValue("$ver", group.Version);
-                convCmd.Parameters.AddWithValue("$color", group.AvatarColorHex);
-                convCmd.Parameters.AddWithValue("$joined", group.IsJoined ? 1 : 0);
-                await convCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                verCmd.Transaction = tx;
+                verCmd.CommandText = "SELECT Version FROM Conversations WHERE ConversationId = $gid LIMIT 1;";
+                verCmd.Parameters.AddWithValue("$gid", gid);
+                var scalar = await verCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                if (scalar is long ver)
+                {
+                    existingVersion = ver;
+                }
             }
 
-            await using (var delMembers = conn.CreateCommand())
+            var acceptMetadata = existingVersion < 0 || group.Version >= existingVersion;
+            if (acceptMetadata)
             {
-                delMembers.Transaction = tx;
-                delMembers.CommandText = "DELETE FROM GroupMembers WHERE GroupId = $gid;";
-                delMembers.Parameters.AddWithValue("$gid", gid);
-                await delMembers.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
+                await using (var convCmd = conn.CreateCommand())
+                {
+                    convCmd.Transaction = tx;
+                    convCmd.CommandText = """
+                        INSERT INTO Conversations (ConversationId, Kind, Title, UpdatedAtUtcMs, GroupKind, Version, AvatarColorHex, IsJoined)
+                        VALUES ($gid, $kind, $title, $ts, $gkind, $ver, $color, $joined)
+                        ON CONFLICT(ConversationId) DO UPDATE SET
+                            Kind = excluded.Kind,
+                            Title = excluded.Title,
+                            GroupKind = excluded.GroupKind,
+                            Version = excluded.Version,
+                            AvatarColorHex = excluded.AvatarColorHex,
+                            IsJoined = excluded.IsJoined,
+                            UpdatedAtUtcMs = CASE
+                                WHEN excluded.UpdatedAtUtcMs > Conversations.UpdatedAtUtcMs THEN excluded.UpdatedAtUtcMs
+                                ELSE Conversations.UpdatedAtUtcMs
+                            END;
+                        """;
+                    convCmd.Parameters.AddWithValue("$gid", gid);
+                    convCmd.Parameters.AddWithValue("$kind", (int)ConversationKind.Group);
+                    convCmd.Parameters.AddWithValue("$title", group.Title);
+                    convCmd.Parameters.AddWithValue("$ts", updatedMs);
+                    convCmd.Parameters.AddWithValue("$gkind", (int)group.Kind);
+                    convCmd.Parameters.AddWithValue("$ver", group.Version);
+                    convCmd.Parameters.AddWithValue("$color", group.AvatarColorHex);
+                    convCmd.Parameters.AddWithValue("$joined", group.IsJoined ? 1 : 0);
+                    await convCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
 
-            foreach (var memberId in group.MemberIds.Distinct())
-            {
-                await using var insMember = conn.CreateCommand();
-                insMember.Transaction = tx;
-                insMember.CommandText = """
-                    INSERT INTO GroupMembers (GroupId, PeerId, DisplayName)
-                    VALUES ($gid, $pid, $name);
-                    """;
-                insMember.Parameters.AddWithValue("$gid", gid);
-                insMember.Parameters.AddWithValue("$pid", memberId.ToString("D"));
-                insMember.Parameters.AddWithValue(
-                    "$name",
-                    group.MemberNames.TryGetValue(memberId, out var mName) ? mName : string.Empty);
-                await insMember.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                await using (var delMembers = conn.CreateCommand())
+                {
+                    delMembers.Transaction = tx;
+                    delMembers.CommandText = "DELETE FROM GroupMembers WHERE GroupId = $gid;";
+                    delMembers.Parameters.AddWithValue("$gid", gid);
+                    await delMembers.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                foreach (var memberId in group.MemberIds.Distinct())
+                {
+                    await using var insMember = conn.CreateCommand();
+                    insMember.Transaction = tx;
+                    insMember.CommandText = """
+                        INSERT INTO GroupMembers (GroupId, PeerId, DisplayName)
+                        VALUES ($gid, $pid, $name);
+                        """;
+                    insMember.Parameters.AddWithValue("$gid", gid);
+                    insMember.Parameters.AddWithValue("$pid", memberId.ToString("D"));
+                    insMember.Parameters.AddWithValue(
+                        "$name",
+                        group.MemberNames.TryGetValue(memberId, out var mName) ? mName : string.Empty);
+                    await insMember.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
 
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -573,68 +591,77 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
             }
         }
 
-        _connection = new SqliteConnection(_connectionString);
-        await _connection.OpenAsync(ct).ConfigureAwait(false);
+        var conn = new SqliteConnection(_connectionString);
+        try
+        {
+            await conn.OpenAsync(ct).ConfigureAwait(false);
 
-        await using var cmd = _connection.CreateCommand();
-        cmd.CommandText = """
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 3000;
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA busy_timeout = 3000;
 
-            CREATE TABLE IF NOT EXISTS Peers (
-                PeerId TEXT PRIMARY KEY,
-                DisplayName TEXT NOT NULL,
-                IpAddress TEXT NOT NULL,
-                TcpPort INTEGER NOT NULL,
-                StatusText TEXT NOT NULL DEFAULT '',
-                ClientKind INTEGER NOT NULL DEFAULT 0,
-                AvatarColorHex TEXT NOT NULL DEFAULT '#89B4FA',
-                LastSeenUtcMs INTEGER NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS Peers (
+                    PeerId TEXT PRIMARY KEY,
+                    DisplayName TEXT NOT NULL,
+                    IpAddress TEXT NOT NULL,
+                    TcpPort INTEGER NOT NULL,
+                    StatusText TEXT NOT NULL DEFAULT '',
+                    ClientKind INTEGER NOT NULL DEFAULT 0,
+                    AvatarColorHex TEXT NOT NULL DEFAULT '#89B4FA',
+                    LastSeenUtcMs INTEGER NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS Conversations (
-                ConversationId TEXT PRIMARY KEY,
-                Kind INTEGER NOT NULL DEFAULT 0,
-                Title TEXT NULL,
-                UpdatedAtUtcMs INTEGER NOT NULL,
-                GroupKind INTEGER NOT NULL DEFAULT 0,
-                Version INTEGER NOT NULL DEFAULT 1,
-                AvatarColorHex TEXT NOT NULL DEFAULT '#CBA6F7',
-                IsJoined INTEGER NOT NULL DEFAULT 1
-            );
+                CREATE TABLE IF NOT EXISTS Conversations (
+                    ConversationId TEXT PRIMARY KEY,
+                    Kind INTEGER NOT NULL DEFAULT 0,
+                    Title TEXT NULL,
+                    UpdatedAtUtcMs INTEGER NOT NULL,
+                    GroupKind INTEGER NOT NULL DEFAULT 0,
+                    Version INTEGER NOT NULL DEFAULT 1,
+                    AvatarColorHex TEXT NOT NULL DEFAULT '#CBA6F7',
+                    IsJoined INTEGER NOT NULL DEFAULT 1
+                );
 
-            CREATE TABLE IF NOT EXISTS GroupMembers (
-                GroupId TEXT NOT NULL,
-                PeerId TEXT NOT NULL,
-                DisplayName TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (GroupId, PeerId)
-            );
+                CREATE TABLE IF NOT EXISTS GroupMembers (
+                    GroupId TEXT NOT NULL,
+                    PeerId TEXT NOT NULL,
+                    DisplayName TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (GroupId, PeerId)
+                );
 
-            CREATE TABLE IF NOT EXISTS Messages (
-                MessageId TEXT PRIMARY KEY,
-                ConversationId TEXT NOT NULL,
-                ConversationKind INTEGER NOT NULL DEFAULT 0,
-                SenderId TEXT NOT NULL,
-                SenderName TEXT NULL,
-                IsOutgoing INTEGER NOT NULL,
-                Text TEXT NOT NULL,
-                TimestampUtcMs INTEGER NOT NULL,
-                DeliveryState INTEGER NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS Messages (
+                    MessageId TEXT PRIMARY KEY,
+                    ConversationId TEXT NOT NULL,
+                    ConversationKind INTEGER NOT NULL DEFAULT 0,
+                    SenderId TEXT NOT NULL,
+                    SenderName TEXT NULL,
+                    IsOutgoing INTEGER NOT NULL,
+                    Text TEXT NOT NULL,
+                    TimestampUtcMs INTEGER NOT NULL,
+                    DeliveryState INTEGER NOT NULL
+                );
 
-            CREATE INDEX IF NOT EXISTS IX_Messages_Conversation_Time
-                ON Messages (ConversationId, TimestampUtcMs);
-            """;
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                CREATE INDEX IF NOT EXISTS IX_Messages_Conversation_Time
+                    ON Messages (ConversationId, TimestampUtcMs);
+                """;
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
-        await EnsureColumnAsync(_connection, "Conversations", "GroupKind", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
-        await EnsureColumnAsync(_connection, "Conversations", "Version", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
-        await EnsureColumnAsync(_connection, "Conversations", "AvatarColorHex", "TEXT NOT NULL DEFAULT '#CBA6F7'", ct).ConfigureAwait(false);
-        await EnsureColumnAsync(_connection, "Conversations", "IsJoined", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(conn, "Conversations", "GroupKind", "INTEGER NOT NULL DEFAULT 0", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(conn, "Conversations", "Version", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(conn, "Conversations", "AvatarColorHex", "TEXT NOT NULL DEFAULT '#CBA6F7'", ct).ConfigureAwait(false);
+            await EnsureColumnAsync(conn, "Conversations", "IsJoined", "INTEGER NOT NULL DEFAULT 1", ct).ConfigureAwait(false);
 
-        _initialized = true;
-        return _connection;
+            _connection = conn;
+            _initialized = true;
+            return conn;
+        }
+        catch
+        {
+            await conn.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static async Task EnsureColumnAsync(
@@ -674,21 +701,23 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
         DeliveryState = (MessageDeliveryState)reader.GetInt32(8)
     };
 
+    private int _disposeStarted;
+
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
         {
             return;
         }
 
-        var acquired = await _gate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        var acquired = await _gate.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        if (!acquired)
+        {
+            return;
+        }
+
         try
         {
-            if (_disposed)
-            {
-                return;
-            }
-
             _disposed = true;
             if (_connection is not null)
             {
@@ -700,30 +729,26 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
         }
         finally
         {
-            if (acquired)
-            {
-                _gate.Release();
-            }
-
+            _gate.Release();
             _gate.Dispose();
         }
     }
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
         {
             return;
         }
 
-        var acquired = _gate.Wait(TimeSpan.FromSeconds(2));
+        var acquired = _gate.Wait(TimeSpan.FromSeconds(5));
+        if (!acquired)
+        {
+            return;
+        }
+
         try
         {
-            if (_disposed)
-            {
-                return;
-            }
-
             _disposed = true;
             if (_connection is not null)
             {
@@ -735,11 +760,7 @@ public sealed class SqliteMessageStore : IMessageStore, IAsyncDisposable, IDispo
         }
         finally
         {
-            if (acquired)
-            {
-                _gate.Release();
-            }
-
+            _gate.Release();
             _gate.Dispose();
         }
     }

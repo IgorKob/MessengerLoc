@@ -1,8 +1,6 @@
 # MessengerLoc
 
-Serverless peer-to-peer мессенджер для локальной сети на C# (`.NET 10`) с двумя клиентами:
-- **TUI** — кастомный double-buffered ANSI/TrueColor терминальный клиент (`MessengerLoc.Tui`)
-- **GUI** — кроссплатформенный десктопный клиент на Avalonia UI 11 (`MessengerLoc.Gui`)
+Serverless peer-to-peer мессенджер для локальной сети на C# (`.NET 10`) с современным **TUI** — кастомным double-buffered ANSI/TrueColor терминальным клиентом (`MessengerLoc.Tui`).
 
 ## Возможности
 - Автоматическое обнаружение пиров в локальной сети (UDP Multicast `239.255.42.99:45888` + Subnet Broadcast).
@@ -11,9 +9,19 @@ Serverless peer-to-peer мессенджер для локальной сети 
 - Локальная БД истории сообщений, групп и контактов на **SQLite** (`%LocalApplicationData%/MessengerLoc/history_<slot>.db`) — история, статусы доставки и непрочитанные сохраняются между перезапусками.
 - Статусы присутствия (`Online`, `Away`, `Busy`, `Offline`), кастомный статус-текст и смена имени.
 - Индикатор «печатает...» и статусы доставки сообщений (`○` → `✓` → `✓✓` доставлено / `✓✓` прочитано).
-- Полная поддержка мыши и клавиатуры в TUI и современный тёмный интерфейс в GUI.
+- Полная поддержка мыши и клавиатуры в TUI.
+- Готовая сборка под **NativeAOT** (`MessengerLoc.exe`) и одиночный Windows-установщик (`MessengerLoc-Setup-win-x64.exe`) со встроенным шрифтом `Cascadia Mono`, профилем Windows Terminal, автоматической настройкой шрифта для `conhost.exe`, добавлением в `PATH` и удалением через Windows.
 
-## Запуск
+## Сборка и установщик (Windows)
+
+```pwsh
+# Запуск тестов, публикация NativeAOT TUI и сборка одиночного установщика:
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1
+```
+
+Готовый установщик появится в `artifacts/MessengerLoc-Setup-win-x64.exe` (поддерживает и тихий режим `--silent` / `--uninstall`).
+
+## Запуск из исходников
 
 Сборка и тесты:
 ```pwsh
@@ -21,13 +29,13 @@ dotnet build MessengerLoc.slnx
 dotnet test MessengerLoc.slnx
 ```
 
-Запуск двух клиентов на одном ПК (TUI + GUI):
+Запуск двух клиентов на одном ПК:
 ```pwsh
-# Терминал 1 — TUI
+# Терминал 1
 dotnet run --project src/MessengerLoc.Tui -- --profile alice --name "Alice"
 
-# Терминал 2 — GUI
-dotnet run --project src/MessengerLoc.Gui -- --profile bob --name "Bob"
+# Терминал 2
+dotnet run --project src/MessengerLoc.Tui -- --profile bob --name "Bob"
 ```
 
 ### Горячие клавиши в TUI

@@ -45,6 +45,16 @@ public sealed class GroupRegistry
                     }
                 }
 
+                IReadOnlyList<Guid> mergedMembers;
+                if (incoming.Version == existing.Version && incoming.MemberIds.Count > 0 && existing.MemberIds.Count > 0)
+                {
+                    mergedMembers = [.. existing.MemberIds.Union(incoming.MemberIds)];
+                }
+                else
+                {
+                    mergedMembers = incoming.MemberIds.Count > 0 ? incoming.MemberIds : existing.MemberIds;
+                }
+
                 return existing with
                 {
                     Title = string.IsNullOrWhiteSpace(incoming.Title) ? existing.Title : incoming.Title,
@@ -53,7 +63,7 @@ public sealed class GroupRegistry
                     AvatarColorHex = string.IsNullOrWhiteSpace(incoming.AvatarColorHex)
                         ? existing.AvatarColorHex
                         : incoming.AvatarColorHex,
-                    MemberIds = incoming.MemberIds.Count > 0 ? incoming.MemberIds : existing.MemberIds,
+                    MemberIds = mergedMembers,
                     MemberNames = mergedNames,
                     IsJoined = incoming.IsJoined
                 };
@@ -213,10 +223,21 @@ public sealed class GroupRegistry
                 IsJoined = false
             };
 
-            if (!_discoveredRooms.TryGetValue(room.GroupId, out var existing) ||
-                existing.Room.Version < room.Version ||
-                existing.Room.MemberIds.Count != room.MemberIds.Count ||
-                existing.Room.Title != room.Title)
+            if (_discoveredRooms.TryGetValue(room.GroupId, out var existing))
+            {
+                if (room.Version < existing.Room.Version)
+                {
+                    continue;
+                }
+
+                if (existing.Room.Version < room.Version ||
+                    existing.Room.MemberIds.Count != room.MemberIds.Count ||
+                    existing.Room.Title != room.Title)
+                {
+                    changed = true;
+                }
+            }
+            else
             {
                 changed = true;
             }
