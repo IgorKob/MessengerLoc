@@ -64,6 +64,7 @@ public sealed class TuiApp : IAsyncDisposable
     private readonly List<HitTarget> _hitTargets = [];
     private readonly Channel<Action> _uiQueue = Channel.CreateUnbounded<Action>();
     private readonly CancellationTokenSource _cts = new();
+    private CancellationTokenSource? _loadConversationCts;
 
     private IReadOnlyList<PeerInfo> _allPeers = [];
     private IReadOnlyList<GroupConversation> _allGroups = [];
@@ -161,7 +162,9 @@ public sealed class TuiApp : IAsyncDisposable
             if (now - lastSpinUpdate >= TimeSpan.FromMilliseconds(100))
             {
                 lastSpinUpdate = now;
-                if (_allPeers.Any(p => p.IsTyping) || _allGroups.Any(g => g.TypingMembers.Count > 0))
+                if (_allPeers.Any(p => p.IsTyping) ||
+                    _allGroups.Any(g => g.TypingMembers.Count > 0) ||
+                    _activeMessages.Any(m => m.DeliveryState == MessageDeliveryState.Sending))
                 {
                     _spinnerTick = (_spinnerTick + 1) % SpinnerFrames.Length;
                     _dirty = true;
@@ -434,23 +437,68 @@ public sealed class TuiApp : IAsyncDisposable
             .ToList();
     }
 
-    private async Task SelectConversationAsync(Guid conversationId, ConversationKind kind, bool focusComposer)
+    private void RunBackground(Func<Task> work, string? errorTitle = null)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await work().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (!string.IsNullOrWhiteSpace(errorTitle))
+                {
+                    _uiQueue.Writer.TryWrite(() => ShowToast(errorTitle, ex.Message, Theme.Busy));
+                }
+            }
+        });
+    }
+
+    private Task SelectConversationAsync(Guid conversationId, ConversationKind kind, bool focusComposer)
     {
         _selectedConversationId = conversationId;
         _selectedKind = kind;
         _chatScrollFromBottom = 0;
+        _activeMessages = [];
         _node.SetActiveConversation(conversationId);
-
-        var history = await _node.GetConversationMessagesAsync(conversationId).ConfigureAwait(false);
-        _activeMessages = [.. history];
-
-        await _node.MarkConversationReadAsync(conversationId).ConfigureAwait(false);
-        RefreshAllSnapshots();
 
         if (focusComposer)
         {
             _focus = FocusArea.Composer;
         }
+
+        _loadConversationCts?.Cancel();
+        _loadConversationCts?.Dispose();
+        _loadConversationCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        var ct = _loadConversationCts.Token;
+
+        RunBackground(async () =>
+        {
+            var history = await _node.GetConversationMessagesAsync(conversationId, cancellationToken: ct)
+                .ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _uiQueue.Writer.TryWrite(() =>
+            {
+                if (!ct.IsCancellationRequested && _selectedConversationId == conversationId)
+                {
+                    _activeMessages = [.. history];
+                    _chatScrollFromBottom = 0;
+                }
+            });
+
+            await _node.MarkConversationReadAsync(conversationId, ct).ConfigureAwait(false);
+            _uiQueue.Writer.TryWrite(RefreshAllSnapshots);
+        });
+
+        return Task.CompletedTask;
     }
 
     private async Task HandleKeyAsync(ConsoleKeyInfo key)
@@ -677,32 +725,34 @@ public sealed class TuiApp : IAsyncDisposable
         }
     }
 
-    private async Task SendCurrentComposerAsync()
+    private Task SendCurrentComposerAsync()
     {
         var text = _composer.ToString().Trim();
         if (text.Length == 0 || !_selectedConversationId.HasValue)
         {
-            return;
+            return Task.CompletedTask;
         }
+
+        var targetId = _selectedConversationId.Value;
+        var kind = _selectedKind;
 
         _composer.Clear();
         _composerCursor = 0;
+        _chatScrollFromBottom = 0;
+
         if (_sentTypingState)
         {
             _sentTypingState = false;
             SendCurrentTyping(false);
         }
 
-        if (_selectedKind == ConversationKind.Group)
-        {
-            await _node.SendGroupMessageAsync(_selectedConversationId.Value, text).ConfigureAwait(false);
-        }
-        else
-        {
-            await _node.SendMessageAsync(_selectedConversationId.Value, text).ConfigureAwait(false);
-        }
+        RunBackground(
+            () => kind == ConversationKind.Group
+                ? _node.SendGroupMessageAsync(targetId, text, _cts.Token)
+                : _node.SendMessageAsync(targetId, text, _cts.Token),
+            "Ошибка отправки");
 
-        _chatScrollFromBottom = 0;
+        return Task.CompletedTask;
     }
 
     private void NotifyTyping()
@@ -727,14 +777,11 @@ public sealed class TuiApp : IAsyncDisposable
             return;
         }
 
-        if (_selectedKind == ConversationKind.Group)
-        {
-            _ = _node.SendGroupTypingAsync(_selectedConversationId.Value, isTyping);
-        }
-        else
-        {
-            _ = _node.SendTypingAsync(_selectedConversationId.Value, isTyping);
-        }
+        var targetId = _selectedConversationId.Value;
+        var kind = _selectedKind;
+        RunBackground(() => kind == ConversationKind.Group
+            ? _node.SendGroupTypingAsync(targetId, isTyping, _cts.Token)
+            : _node.SendTypingAsync(targetId, isTyping, _cts.Token));
     }
 
     private void OpenProfileModal()
@@ -780,9 +827,7 @@ public sealed class TuiApp : IAsyncDisposable
 
         if (key.Key == ConsoleKey.Enter)
         {
-            await _node.UpdateProfileAsync(_modalName, _modalStatus, _modalStatusText).ConfigureAwait(false);
-            _focus = _focusBeforeModal;
-            ShowToast("Профиль обновлён", $"{_modalName} · {_modalStatus}", Theme.Online);
+            SaveProfileFromModal();
             return;
         }
 
@@ -900,15 +945,49 @@ public sealed class TuiApp : IAsyncDisposable
         }
     }
 
-    private async Task CreateGroupFromModalAsync()
+    private void SaveProfileFromModal()
+    {
+        var name = _modalName;
+        var status = _modalStatus;
+        var statusText = _modalStatusText;
+        _focus = _focusBeforeModal;
+        ShowToast("Профиль обновлён", $"{name} · {status}", Theme.Online);
+
+        RunBackground(() => _node.UpdateProfileAsync(name, status, statusText, _cts.Token), "Ошибка профиля");
+    }
+
+    private Task CreateGroupFromModalAsync()
     {
         var title = string.IsNullOrWhiteSpace(_groupModalTitle)
             ? (_groupModalKind == GroupKind.PublicRoom ? "#general" : "Новая группа")
             : _groupModalTitle.Trim();
+        var kind = _groupModalKind;
+        var members = _groupModalMembers.ToArray();
 
-        var created = await _node.CreateGroupAsync(title, _groupModalKind, _groupModalMembers).ConfigureAwait(false);
         _focus = FocusArea.Composer;
-        await SelectConversationAsync(created.GroupId, ConversationKind.Group, focusComposer: true).ConfigureAwait(false);
+
+        RunBackground(async () =>
+        {
+            var created = await _node.CreateGroupAsync(title, kind, members, _cts.Token).ConfigureAwait(false);
+            _uiQueue.Writer.TryWrite(() =>
+                _ = SelectConversationAsync(created.GroupId, ConversationKind.Group, focusComposer: true));
+        }, "Ошибка создания группы");
+
+        return Task.CompletedTask;
+    }
+
+    private void JoinPublicRoomFromModal(Guid roomId)
+    {
+        _focus = FocusArea.Composer;
+        RunBackground(async () =>
+        {
+            var joined = await _node.JoinPublicRoomAsync(roomId, _cts.Token).ConfigureAwait(false);
+            if (joined is not null)
+            {
+                _uiQueue.Writer.TryWrite(() =>
+                    _ = SelectConversationAsync(joined.GroupId, ConversationKind.Group, focusComposer: true));
+            }
+        }, "Ошибка входа в комнату");
     }
 
     private void RenderFrame(int width, int height)
@@ -1207,7 +1286,11 @@ public sealed class TuiApp : IAsyncDisposable
             var leaveX = x + width - leaveLabel.Length - 2;
             DrawingPrimitives.DrawText(_buffer, leaveX, y + 1, leaveLabel, Theme.Busy, Theme.BgSurface, leaveLabel.Length, CellStyle.Bold);
             var gid = group.GroupId;
-            RegisterClick(leaveX, y + 1, leaveLabel.Length, 1, () => _node.LeaveGroupAsync(gid));
+            RegisterClick(leaveX, y + 1, leaveLabel.Length, 1, () =>
+            {
+                RunBackground(() => _node.LeaveGroupAsync(gid, _cts.Token), "Ошибка выхода");
+                return Task.CompletedTask;
+            });
         }
         else if (peer is not null)
         {
@@ -1629,11 +1712,10 @@ public sealed class TuiApp : IAsyncDisposable
         var saveX = cancelX - saveLabel.Length - 2;
 
         DrawingPrimitives.DrawText(_buffer, saveX, my + 11, saveLabel, Theme.TextDark, Theme.Online, saveLabel.Length, CellStyle.Bold);
-        RegisterClick(saveX, my + 11, saveLabel.Length, 1, async () =>
+        RegisterClick(saveX, my + 11, saveLabel.Length, 1, () =>
         {
-            await _node.UpdateProfileAsync(_modalName, _modalStatus, _modalStatusText).ConfigureAwait(false);
-            _focus = _focusBeforeModal;
-            ShowToast("Профиль обновлён", $"{_modalName} · {_modalStatus}", Theme.Online);
+            SaveProfileFromModal();
+            return Task.CompletedTask;
         });
 
         DrawingPrimitives.DrawText(_buffer, cancelX, my + 11, cancelLabel, Theme.TextPrimary, Theme.BgSurface, cancelLabel.Length);
@@ -1679,14 +1761,10 @@ public sealed class TuiApp : IAsyncDisposable
                 var jx = mx + modalW - joinBtn.Length - 3;
                 DrawingPrimitives.DrawText(_buffer, jx, row, joinBtn, Theme.TextDark, Theme.Teal, joinBtn.Length, CellStyle.Bold);
                 var capturedRoomId = room.GroupId;
-                RegisterClick(mx + 2, row, modalW - 4, 1, async () =>
+                RegisterClick(mx + 2, row, modalW - 4, 1, () =>
                 {
-                    var joined = await _node.JoinPublicRoomAsync(capturedRoomId).ConfigureAwait(false);
-                    _focus = FocusArea.Composer;
-                    if (joined is not null)
-                    {
-                        await SelectConversationAsync(joined.GroupId, ConversationKind.Group, focusComposer: true).ConfigureAwait(false);
-                    }
+                    JoinPublicRoomFromModal(capturedRoomId);
+                    return Task.CompletedTask;
                 });
                 row++;
             }
@@ -1803,9 +1881,9 @@ public sealed class TuiApp : IAsyncDisposable
         _ => ('○', Theme.Offline, "Offline")
     };
 
-    private static (string Glyph, RgbColor Color) GetDeliveryGlyph(ChatMessage msg) => msg.DeliveryState switch
+    private (string Glyph, RgbColor Color) GetDeliveryGlyph(ChatMessage msg) => msg.DeliveryState switch
     {
-        MessageDeliveryState.Sending => ("○", Theme.TextMuted),
+        MessageDeliveryState.Sending => (SpinnerFrames[_spinnerTick].ToString(), Theme.Away),
         MessageDeliveryState.Sent => ("✓", Theme.TextSecondary),
         MessageDeliveryState.Delivered => ("✓✓", Theme.TextSecondary),
         MessageDeliveryState.Read => ("✓✓", Theme.Teal),
@@ -1816,6 +1894,8 @@ public sealed class TuiApp : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _cts.CancelAsync().ConfigureAwait(false);
+        _loadConversationCts?.Cancel();
+        _loadConversationCts?.Dispose();
         _cts.Dispose();
     }
 }

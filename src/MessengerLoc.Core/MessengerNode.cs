@@ -212,7 +212,7 @@ public sealed class MessengerNode : IAsyncDisposable
 
         MessageReceived?.Invoke(message);
 
-        if (_transport is null || !_registry.TryGet(peerId, out var peer) || peer is null)
+        if (_transport is null || !_registry.TryGet(peerId, out var peer) || peer is null || peer.Status == PeerStatus.Offline)
         {
             await UpdateMessageStateAsync(message.MessageId, MessageDeliveryState.Failed, cancellationToken)
                 .ConfigureAwait(false);
@@ -283,8 +283,17 @@ public sealed class MessengerNode : IAsyncDisposable
                 Status = Profile.Status,
                 StatusText = Profile.StatusText
             });
-            await _transport.BroadcastToConnectedAsync(PacketType.StatusUpdate, payload, cancellationToken)
-                .ConfigureAwait(false);
+            using var broadcastCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            broadcastCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            try
+            {
+                await _transport.BroadcastToConnectedAsync(PacketType.StatusUpdate, payload, broadcastCts.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Best-effort status broadcast timed out.
+            }
         }
     }
 
@@ -391,8 +400,6 @@ public sealed class MessengerNode : IAsyncDisposable
             IsJoined = false
         };
 
-        await BroadcastGroupSyncAsync(leftSync, PacketType.GroupMemberSync, cancellationToken).ConfigureAwait(false);
-
         _groupRegistry.RemoveGroup(groupId);
         await _messageStore.DeleteGroupAsync(groupId, cancellationToken).ConfigureAwait(false);
         GroupRemoved?.Invoke(groupId);
@@ -402,6 +409,8 @@ public sealed class MessengerNode : IAsyncDisposable
             PublicRoomsChanged?.Invoke();
             _discovery?.TriggerAnnounce();
         }
+
+        await BroadcastGroupSyncAsync(leftSync, PacketType.GroupMemberSync, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<ChatMessage> SendGroupMessageAsync(
