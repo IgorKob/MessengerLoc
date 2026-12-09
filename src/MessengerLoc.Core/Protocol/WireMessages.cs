@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using MessengerLoc.Core.Models;
 
 namespace MessengerLoc.Core.Protocol;
@@ -108,16 +109,109 @@ public sealed record GroupTypingPayload
     public bool IsTyping { get; init; }
 }
 
+public sealed record MessageEditPayload
+{
+    public Guid OpId { get; init; }
+    public Guid MessageId { get; init; }
+    public Guid ConversationId { get; init; }
+    public ConversationKind ConversationKind { get; init; } = ConversationKind.Direct;
+    public Guid SenderId { get; init; }
+    public string NewText { get; init; } = string.Empty;
+    public long EditVersion { get; init; }
+    public DateTimeOffset EditedAtUtc { get; init; }
+}
+
+public sealed record MessageDeletePayload
+{
+    public Guid OpId { get; init; }
+    public Guid MessageId { get; init; }
+    public Guid ConversationId { get; init; }
+    public ConversationKind ConversationKind { get; init; } = ConversationKind.Direct;
+    public Guid SenderId { get; init; }
+    public long Version { get; init; }
+    public DateTimeOffset DeletedAtUtc { get; init; }
+}
+
+public sealed record MutationAckPayload
+{
+    public Guid OpId { get; init; }
+    public Guid MessageId { get; init; }
+    public long Version { get; init; }
+}
+
+public sealed record GroupHistoryDigestEntry
+{
+    public Guid MessageId { get; init; }
+    public long EditVersion { get; init; }
+    public bool IsDeleted { get; init; }
+}
+
+public sealed record GroupHistoryDigestPayload
+{
+    public Guid GroupId { get; init; }
+    public List<GroupHistoryDigestEntry> Entries { get; init; } = [];
+}
+
+public sealed record GroupHistoryPullRequestPayload
+{
+    public Guid GroupId { get; init; }
+    public List<Guid> MessageIds { get; init; } = [];
+}
+
+public sealed record GroupHistoryEntry
+{
+    public Guid MessageId { get; init; }
+    public Guid GroupId { get; init; }
+    public Guid SenderId { get; init; }
+    public string SenderName { get; init; } = string.Empty;
+    public string Text { get; init; } = string.Empty;
+    public DateTimeOffset TimestampUtc { get; init; }
+    public long EditVersion { get; init; }
+    public DateTimeOffset? EditedAtUtc { get; init; }
+    public bool IsDeleted { get; init; }
+    public DateTimeOffset? DeletedAtUtc { get; init; }
+}
+
+public sealed record GroupHistoryBatchPayload
+{
+    public Guid GroupId { get; init; }
+    public List<GroupHistoryEntry> Messages { get; init; } = [];
+}
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(PublicRoomBeacon))]
+[JsonSerializable(typeof(PeerBeacon))]
+[JsonSerializable(typeof(HandshakePayload))]
+[JsonSerializable(typeof(ChatMessagePayload))]
+[JsonSerializable(typeof(MessageAckPayload))]
+[JsonSerializable(typeof(TypingPayload))]
+[JsonSerializable(typeof(StatusPayload))]
+[JsonSerializable(typeof(GroupSyncPayload))]
+[JsonSerializable(typeof(GroupChatMessagePayload))]
+[JsonSerializable(typeof(GroupTypingPayload))]
+[JsonSerializable(typeof(MessageEditPayload))]
+[JsonSerializable(typeof(MessageDeletePayload))]
+[JsonSerializable(typeof(MutationAckPayload))]
+[JsonSerializable(typeof(GroupHistoryDigestEntry))]
+[JsonSerializable(typeof(GroupHistoryDigestPayload))]
+[JsonSerializable(typeof(GroupHistoryPullRequestPayload))]
+[JsonSerializable(typeof(GroupHistoryEntry))]
+[JsonSerializable(typeof(GroupHistoryBatchPayload))]
+internal sealed partial class MessengerWireJsonContext : JsonSerializerContext;
+
 public static class WireJson
 {
-    public static readonly JsonSerializerOptions Options = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
+    public static JsonSerializerOptions Options => MessengerWireJsonContext.Default.Options;
 
-    public static byte[] Serialize<T>(T value) => JsonSerializer.SerializeToUtf8Bytes(value, Options);
+    public static byte[] Serialize<T>(T value) =>
+        JsonSerializer.SerializeToUtf8Bytes(value, GetTypeInfo<T>());
 
     public static T? Deserialize<T>(ReadOnlySpan<byte> utf8Bytes) =>
-        JsonSerializer.Deserialize<T>(utf8Bytes, Options);
+        JsonSerializer.Deserialize(utf8Bytes, GetTypeInfo<T>());
+
+    private static JsonTypeInfo<T> GetTypeInfo<T>() =>
+        (JsonTypeInfo<T>)(MessengerWireJsonContext.Default.GetTypeInfo(typeof(T))
+            ?? throw new InvalidOperationException($"Type '{typeof(T).FullName}' is not registered for AOT JSON serialization."));
 }

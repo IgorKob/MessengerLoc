@@ -1,17 +1,19 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using MessengerLoc.Core.Models;
 
 namespace MessengerLoc.Core.Storage;
 
+[JsonSourceGenerationOptions(
+    WriteIndented = true,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(UserProfile))]
+internal sealed partial class ProfileJsonContext : JsonSerializerContext;
+
 public sealed class JsonProfileStore : IProfileStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
     private readonly string _directory;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     public JsonProfileStore(string? baseDirectory = null)
     {
@@ -31,7 +33,10 @@ public sealed class JsonProfileStore : IProfileStore
             try
             {
                 await using var stream = File.OpenRead(path);
-                var loaded = await JsonSerializer.DeserializeAsync<UserProfile>(stream, JsonOptions, cancellationToken)
+                var loaded = await JsonSerializer.DeserializeAsync(
+                        stream,
+                        ProfileJsonContext.Default.UserProfile,
+                        cancellationToken)
                     .ConfigureAwait(false);
                 if (loaded is not null)
                 {
@@ -81,10 +86,44 @@ public sealed class JsonProfileStore : IProfileStore
 
     public async Task SaveAsync(string slot, UserProfile profile, CancellationToken cancellationToken = default)
     {
-        Directory.CreateDirectory(_directory);
-        var path = GetPath(slot);
-        await using var stream = File.Create(path);
-        await JsonSerializer.SerializeAsync(stream, profile, JsonOptions, cancellationToken).ConfigureAwait(false);
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(_directory);
+            var path = GetPath(slot);
+            var tmpPath = $"{path}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await using (var stream = File.Create(tmpPath))
+                {
+                    await JsonSerializer.SerializeAsync(
+                            stream,
+                            profile,
+                            ProfileJsonContext.Default.UserProfile,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                File.Move(tmpPath, path, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+
+                throw;
+            }
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     private string GetPath(string slot) => Path.Combine(_directory, $"profile_{slot}.json");

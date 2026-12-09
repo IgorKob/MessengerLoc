@@ -125,7 +125,7 @@ public sealed class InputReader
 
         // AltGr on international keyboards sets RightAlt + LeftCtrl simultaneously; avoid treating printable chars as Ctrl+Alt.
         if ((key.ControlKeyState & (RightAltPressed | LeftCtrlPressed)) == (RightAltPressed | LeftCtrlPressed) &&
-            key.UnicodeChar != '\0')
+            key.UnicodeChar != 0)
         {
             ctrl = false;
             alt = false;
@@ -135,7 +135,7 @@ public sealed class InputReader
             ? (ConsoleKey)key.VirtualKeyCode
             : ConsoleKey.None;
 
-        keyInfo = new ConsoleKeyInfo(key.UnicodeChar, consoleKey, shift, alt, ctrl);
+        keyInfo = new ConsoleKeyInfo((char)key.UnicodeChar, consoleKey, shift, alt, ctrl);
         return true;
     }
 
@@ -222,8 +222,17 @@ public sealed class InputReader
         var buf = new List<char>(24);
         var terminator = '\0';
 
-        for (var i = 0; i < 32 && Console.KeyAvailable; i++)
+        for (var i = 0; i < 32; i++)
         {
+            if (!Console.KeyAvailable)
+            {
+                Thread.Sleep(1);
+                if (!Console.KeyAvailable)
+                {
+                    break;
+                }
+            }
+
             var k = Console.ReadKey(intercept: true);
             if (k.KeyChar is 'M' or 'm')
             {
@@ -263,6 +272,12 @@ public sealed class InputReader
             return true;
         }
 
+        if ((cb & 32) != 0)
+        {
+            // Mouse motion/drag event; ignore as discrete click.
+            return false;
+        }
+
         if (terminator == 'M' && (cb & 3) == 0)
         {
             mouseEvent = new MouseInputEvent(x, y, MouseAction.LeftClick);
@@ -284,7 +299,7 @@ public sealed class InputReader
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNumberOfConsoleInputEvents(IntPtr hConsoleInput, out uint lpcNumberOfEvents);
 
-    [DllImport("kernel32.dll", EntryPoint = "ReadConsoleInputW", SetLastError = true)]
+    [DllImport("kernel32.dll", EntryPoint = "ReadConsoleInputW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool ReadConsoleInputW(
         IntPtr hConsoleInput,
         [Out] InputRecord[] lpBuffer,
@@ -298,14 +313,14 @@ public sealed class InputReader
         public short Y;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct KeyEventRecord
     {
         public int KeyDown;
         public ushort RepeatCount;
         public ushort VirtualKeyCode;
         public ushort VirtualScanCode;
-        public char UnicodeChar;
+        public ushort UnicodeChar;
         public uint ControlKeyState;
     }
 
@@ -318,7 +333,7 @@ public sealed class InputReader
         public uint EventFlags;
     }
 
-    [StructLayout(LayoutKind.Explicit)]
+    [StructLayout(LayoutKind.Explicit, CharSet = CharSet.Unicode)]
     private struct InputRecord
     {
         [FieldOffset(0)] public ushort EventType;

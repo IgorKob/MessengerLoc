@@ -93,13 +93,24 @@ public static class DrawingPrimitives
         var count = Math.Min(text.Length, maxWidth);
         if (text.Length > maxWidth && maxWidth >= 2)
         {
-            for (var i = 0; i < maxWidth - 1; i++)
+            var keep = maxWidth - 1;
+            if (keep > 0 && char.IsHighSurrogate(text[keep - 1]))
+            {
+                keep--;
+            }
+
+            for (var i = 0; i < keep; i++)
             {
                 buf.SetCell(x + i, y, text[i], fg, bg, style);
             }
 
-            buf.SetCell(x + maxWidth - 1, y, '…', fg, bg, style);
+            buf.SetCell(x + keep, y, '…', fg, bg, style);
             return;
+        }
+
+        if (count > 0 && count < text.Length && char.IsHighSurrogate(text[count - 1]))
+        {
+            count--;
         }
 
         for (var i = 0; i < count; i++)
@@ -125,7 +136,17 @@ public static class DrawingPrimitives
         var lines = new List<string>();
         if (maxWidth <= 1)
         {
-            lines.Add(text);
+            if (string.IsNullOrEmpty(text))
+            {
+                lines.Add(string.Empty);
+                return lines;
+            }
+
+            foreach (var ch in text.Replace("\r\n", "\n"))
+            {
+                lines.Add(ch == '\n' ? string.Empty : ch.ToString());
+            }
+
             return lines;
         }
 
